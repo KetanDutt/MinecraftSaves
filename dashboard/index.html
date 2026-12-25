@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Minecraft Saves — Backup Manager</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.all.min.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
+            <path d="m3.3 7 8.7 5 8.7-5"/>
+            <path d="M12 22V12"/>
+          </svg>
+        </div>
+        <div>
+          <h1>Minecraft Saves</h1>
+          <p>World analyzer, compressed backups &amp; safe restore</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <nav class="segmented" role="tablist" aria-label="Dashboard sections">
+          <div class="seg-indicator" id="segIndicator" aria-hidden="true"></div>
+          <button class="seg-btn active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
+          <button class="seg-btn" role="tab" aria-selected="false" data-tab="backups">Backups</button>
+          <button class="seg-btn" role="tab" aria-selected="false" data-tab="history">Git History</button>
+        </nav>
+
+        <button id="backupNowBtn" class="btn btn-primary" type="button">Backup Now</button>
+
+        <button id="refreshBtn" class="btn btn-secondary icon-btn" title="Refresh data" aria-label="Refresh data">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
+            <path d="M21 3v5h-5"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Top Metrics Strip -->
+    <section class="metrics" aria-label="Repository metrics">
+      <div class="metric">
+        <span class="metric-label">Legacy .git Size</span>
+        <strong class="metric-value tabular" id="gitSize">—</strong>
+        <span class="metric-sub">Full history preserved</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Compressed Backups</span>
+        <strong class="metric-value tabular" id="backupsSize">—</strong>
+        <span class="metric-sub" id="backupsCount">0 archives</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Auto-Backup</span>
+        <strong class="metric-value" id="autoStatus">Off</strong>
+        <span class="metric-sub" id="autoSub">Manual mode</span>
+      </div>
+      <div class="metric">
+        <span class="metric-label">Minecraft Saves</span>
+        <strong class="metric-value" id="mcState">Checking</strong>
+        <span class="metric-sub mono" id="mcPath">—</span>
+      </div>
+    </section>
+
+    <!-- Tab: Overview -->
+    <div class="tab-panel active" id="tab-overview">
+      <section class="section">
+        <div class="section-header">
+          <h2>Worlds</h2>
+          <span class="section-hint">Parsed from level.dat, stats &amp; advancements</span>
+        </div>
+        <div id="worldsGrid" class="worlds-grid">
+          <div class="empty-state">Loading worlds…</div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2>Auto-Backup Schedule &amp; Paths</h2>
+          <div class="row-actions">
+            <button type="button" class="btn btn-ghost" onclick="openFolder('saves')">Open Saves Folder</button>
+            <button type="button" class="btn btn-ghost" onclick="openFolder('backups')">Open Backups Folder</button>
+          </div>
+        </div>
+        <form id="autoForm" class="auto-form">
+          <label class="switch">
+            <input type="checkbox" id="autoEnabled" />
+            <span class="switch-track" aria-hidden="true"></span>
+            <span>Enable</span>
+          </label>
+          <label class="field">
+            Target world
+            <select id="autoWorld"></select>
+          </label>
+          <label class="field">
+            Interval (min)
+            <input type="number" id="autoInterval" min="1" max="1440" value="30" />
+          </label>
+          <label class="field">
+            Keep latest (0 = all)
+            <input type="number" id="autoMaxBackups" min="0" max="100" value="10" />
+          </label>
+          <button type="submit" class="btn btn-primary">Save Schedule</button>
+        </form>
+        <form id="pathsForm" class="auto-form" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
+          <label class="field" style="flex:1;min-width:240px">
+            Custom Minecraft / TLauncher saves path
+            <input type="text" id="savesDirInput" placeholder="Auto-detected if blank" />
+          </label>
+          <label class="field" style="flex:1;min-width:240px">
+            Cloud sync copy folder (Google Drive / OneDrive)
+            <input type="text" id="cloudSyncInput" placeholder="Optional post-backup copy path" />
+          </label>
+          <button type="submit" class="btn btn-secondary">Save Paths</button>
+        </form>
+      </section>
+    </div>
+
+    <!-- Tab: Backups -->
+    <div class="tab-panel" id="tab-backups">
+      <section class="section">
+        <div class="section-header">
+          <h2>Compressed Archives</h2>
+          <span class="section-hint">Stored locally in backups/ (ignored by Git)</span>
+        </div>
+        <div id="backupsList" class="list">
+          <div class="empty-state">No compressed backups yet.</div>
+        </div>
+      </section>
+    </div>
+
+    <!-- Tab: Git History -->
+    <div class="tab-panel" id="tab-history">
+      <section class="section">
+        <div class="section-header">
+          <h2>Legacy Git Timeline</h2>
+          <span class="section-hint">All 19 commits remain intact on main</span>
+        </div>
+        <div id="gitHistory" class="list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- In-page Glass Modal -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal">
+      <h3 id="modalTitle">Confirm</h3>
+      <p id="modalDesc"></p>
+      <div id="modalBody"></div>
+      <div class="modal-actions">
+        <button id="modalCancel" class="btn btn-ghost" type="button">Cancel</button>
+        <button id="modalConfirm" class="btn btn-primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

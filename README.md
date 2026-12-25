@@ -1,56 +1,47 @@
-# 🧱 Minecraft World Save Tracker
+# Minecraft Backup Manager
 
-Welcome to my Minecraft world save repository!  
-Each commit in this repo represents a different save state of my Minecraft world, allowing you to track the progression and evolution of my builds, adventures, and exploration over time.
+A local, zero-dependency **Minecraft backup dashboard, world analyzer, and safe restore system** designed to keep your worlds backed up as compressed `.zip` archives (and optional **GitHub Releases**) instead of bloating Git history with raw `.mca` region files.
 
-## 📂 What’s Inside
+## Features
+- **World Content Analyzer (`nbt_analyzer.py`)** — Pure-Python NBT parser that reads `level.dat`, `stats/*.json`, `advancements/*.json`, and region files to display playtime, Minecraft days, seed, player coordinates, XP level, inventory preview, deaths, mob kills, top mined blocks, and Overworld/Nether/End region counts.
+- **Compressed Backups (`backups/`)** — Creates timestamped `.zip` archives while skipping `session.lock`, `level.dat_old`, and `*.dat_old`. Tracks lightweight metadata in `backups/manifest.json`.
+- **Safe Restore** — Restores any archive into `%APPDATA%\.minecraft\saves` with an automatic pre-restore safety backup if the target world already exists.
+- **Auto-Backup Scheduler** — Background thread with configurable interval (minutes) and retention policy (`max_backups`, keeping the newest N archives).
+- **Backup Integrity Verification & Download** — Verify any `.zip` archive with `testzip()` or download it directly from the dashboard.
+- **GitHub Releases Upload** — One-click upload of compressed backups via `gh release create` (see `scripts/upload_release.ps1`).
+- **Cached World Analysis** — Caches directory scans keyed by `level.dat` mtime for fast dashboard refreshes.
 
-This repository contains my Minecraft `saves` folder, specifically focused on a single world (or multiple, if applicable). Each update reflects new gameplay progress, including:
+## Quick Start (Windows One-Click)
+Double-click **`install_and_run.bat`** — it checks Python, creates `.venv`, installs dependencies from `requirements.txt`, opens `http://127.0.0.1:8765`, and starts the server.
 
-- Building updates 🏗️  
-- Resource gathering 🌲⛏️  
-- Redstone contraptions ⚡  
-- Exploration and discoveries 🗺️  
-- Survival achievements 🛡️  
+Or run manually:
+```powershell
+python server.py
+```
 
-## 🔄 Commit History as Timeline
+## Headless CLI (Agent & Automation Friendly)
+```powershell
+python cli.py status --json
+python cli.py worlds --json
+python cli.py backup --source repo --world "My New World" --note "Pre-dragon"
+python cli.py restore-repo --world "My New World"
+python cli.py git-restore --commit 1e2efd7 --world "My New World"
+python cli.py verify --archive "<file>.zip"
+python cli.py config --enable-auto true --interval 30 --max-backups 10
+```
 
-Every commit in this repo is a snapshot of the world at a specific point in time.  
-Feel free to browse the commit history to "rewind" or "fast-forward" through the development of the world.
+## No CI / No GitHub Workflows Policy
+See [`docs/NO_CI.md`](docs/NO_CI.md). **Do not add GitHub Actions workflows or CI pipelines to this repository.**
 
-- Want to see how a structure evolved?  
-  → Check out the commits!
-- Curious what progress was made in a single play session?  
-  → Each commit = one save state.
+## Project Structure
+- `server.py` — HTTP API server, background auto-backup scheduler, ZIP backup/restore, GitHub Release upload
+- `nbt_analyzer.py` — Pure-Python NBT parser and world/ZIP analyzer
+- `dashboard/` — Static web UI (`index.html`, `styles.css`, `app.js`)
+- `scripts/upload_release.ps1` — CLI helper to upload `.zip` backups to GitHub Releases
+- `scripts/shrink_git_history.md` — Safe guide for archiving and shrinking the legacy 1.70 GB `.git` folder
+- `docs/ARCHITECTURE.md` — System design and API reference
+- `.gitignore` / `.gitattributes` — Excludes Minecraft lock/temp files and large `.zip` archives from Git
 
-## 💾 How to Use
-
-If you want to load one of the save states locally:
-
-1. Clone the repo:
-   ```bash
-   git clone https://github.com/KetanDutt/MinecraftSaves.git
-
-2. Checkout the desired commit:
-
-   ```bash
-   git checkout <commit-hash>
-
-3. Copy the world folder from the repo to your local Minecraft `saves` directory:
-
-   * On Windows: `%APPDATA%\.minecraft\saves`
-   * On macOS: `~/Library/Application Support/minecraft/saves`
-   * On Linux: `~/.minecraft/saves`
-
-4. Launch Minecraft and load the world!
-
-## 🛠️ Version Info
-
-* Minecraft Version: *1.21.5*
-* Mods/Datapacks: *No Mods*
-
----
-
-Happy crafting! ⛏️🌄
-Feel free to fork, explore, or use this as a template for your own world save repo.
-
+## Version Info
+- Minecraft Version: **1.21.5** (Vanilla, no mods)
+- Existing legacy Git history (**19 commits**) is fully preserved.

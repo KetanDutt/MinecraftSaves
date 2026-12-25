@@ -1,0 +1,1 @@
+# Core server, CLI, and NBT analyzer use Python's standard library only (zero required dependencies).

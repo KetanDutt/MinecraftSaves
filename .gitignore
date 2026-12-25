@@ -1,0 +1,18 @@
+# Minecraft lock & temporary files
+session.lock
+level.dat_old
+*.dat_old
+
+# Local compressed backup archives (store in GitHub Releases / cloud storage instead of Git)
+backups/*.zip
+backups/*.7z
+backups/*.tar.gz
+
+# Python / backend runtime
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.log
+.DS_Store
+Thumbs.db
