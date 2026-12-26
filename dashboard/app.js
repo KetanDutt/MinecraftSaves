@@ -332,16 +332,35 @@ async function backupWorld(source, name) {
   if (!ok) return;
   const note = document.getElementById('backupNoteInput')?.value || '';
   try {
-    showToast(`Compressing ${name}…`);
-    await api('/api/backups/create', {
+    const { job_id: jobId } = await api('/api/jobs/backup', {
       method: 'POST',
       body: JSON.stringify({ source, world_name: name, note }),
     });
+    showToast(`Backing up ${name}…`);
+    await waitForBackupJob(jobId, name);
     showToast(`Backup created for ${name}.`, 'ok');
     await loadAll();
     switchTab('backups');
   } catch (err) {
     showToast(err.message, 'error');
+  }
+}
+
+async function waitForBackupJob(jobId, worldName) {
+  const deadline = Date.now() + 30 * 60 * 1000;
+  for (;;) {
+    const job = await api(`/api/jobs/${encodeURIComponent(jobId)}`);
+    if (job.status === 'done') return job.result;
+    if (job.status === 'error') throw new Error(job.error || 'Backup failed.');
+    const total = job.total_files || 0;
+    const done = job.files_done || 0;
+    showToast(total
+      ? `Backing up ${worldName}… ${Math.round((done / total) * 100)}% (${done}/${total} files)`
+      : `Backing up ${worldName}…`);
+    if (Date.now() > deadline) {
+      throw new Error('Backup is taking very long — check the Backups tab in a few minutes; it may still finish.');
+    }
+    await new Promise((r) => setTimeout(r, 1200));
   }
 }
 
@@ -468,17 +487,19 @@ async function restoreGitCommit(commitHash, message) {
       <label class="field"><span class="field-label">Restore as folder name</span>
         <input type="text" id="gitTargetName" value="${escapeHtml(detected[0])} (${escapeHtml(commitHash)})" autocomplete="off" />
       </label>
+      <label class="switch switch-row"><input type="checkbox" id="gitRestoreSafety" checked /><span class="switch-track" aria-hidden="true"></span><span>Auto safety backup if folder exists</span></label>
     `,
     confirmText: 'Load into Minecraft',
   });
   if (!ok) return;
   const worldName = document.getElementById('gitWorldSelect')?.value || 'My New World';
   const targetName = document.getElementById('gitTargetName')?.value.trim() || `${worldName} (${commitHash})`;
+  const safety = !!document.getElementById('gitRestoreSafety')?.checked;
   try {
     showToast(`Extracting ${commitHash}…`);
     const res = await api('/api/git/restore', {
       method: 'POST',
-      body: JSON.stringify({ commit_hash: commitHash, world_name: worldName, target_name: targetName }),
+      body: JSON.stringify({ commit_hash: commitHash, world_name: worldName, target_name: targetName, safety_backup: safety }),
     });
     showToast(`Loaded into ${res.restored_to}`, 'ok');
     await loadAll();
@@ -487,62 +508,74 @@ async function restoreGitCommit(commitHash, message) {
   }
 }
 
-/* ---------- Data loader ---------- */
+/* ---------- Data loader (progressive: each section renders as its data arrives) ---------- */
 let cachedWorlds = [];
+let _status = null;
+let _worldsData = null;
+let _backupsData = null;
 
-async function loadAll() {
-  refreshBtn.classList.add('spinning');
-  try {
-    const [status, worlds, backups, git, ec] = await Promise.all([
-      api('/api/status'),
-      api('/api/worlds'),
-      api('/api/backups'),
-      api('/api/git/history'),
-      api('/api/eaglercraft'),
-    ]);
+function retryButtonHtml() {
+  return '<button type="button" class="btn btn-secondary btn-sm" onclick="loadAll()">Retry</button>';
+}
 
-    document.getElementById('gitSize').textContent = `${status.git_size_mb} MB`;
-    document.getElementById('backupsSize').textContent = `${status.backups_size_mb} MB`;
-    document.getElementById('backupsCount').textContent = `${backups.backups.length} archive${backups.backups.length === 1 ? '' : 's'}`;
-    document.getElementById('autoStatus').textContent = status.autobackup.enabled ? 'Active' : 'Off';
-    document.getElementById('autoSub').textContent = status.autobackup.enabled
-      ? `Every ${status.autobackup.interval_minutes}m · keep ${status.autobackup.max_backups || 'all'}`
-      : 'Manual mode';
-    document.getElementById('mcState').textContent = status.mc_saves_exists ? 'Connected' : 'Not found';
-    const mcPathEl = document.getElementById('mcPath');
-    mcPathEl.textContent = status.mc_saves_dir;
-    mcPathEl.title = status.mc_saves_dir;
+function renderMetrics() {
+  if (!_status) return;
+  const status = _status;
+  document.getElementById('gitSize').textContent = `${status.git_size_mb} MB`;
+  document.getElementById('backupsSize').textContent = `${status.backups_size_mb} MB`;
+  if (_backupsData) {
+    document.getElementById('backupsCount').textContent = `${_backupsData.backups.length} archive${_backupsData.backups.length === 1 ? '' : 's'}`;
+  }
+  document.getElementById('autoStatus').textContent = status.autobackup.enabled ? 'Active' : 'Off';
+  document.getElementById('autoSub').textContent = status.autobackup.enabled
+    ? `Every ${status.autobackup.interval_minutes}m · keep ${status.autobackup.max_backups || 'all'}`
+    : 'Manual mode';
+  document.getElementById('mcState').textContent = status.mc_saves_exists ? 'Connected' : 'Not found';
+  const mcPathEl = document.getElementById('mcPath');
+  mcPathEl.textContent = status.mc_saves_dir;
+  mcPathEl.title = status.mc_saves_dir;
+}
 
-    const allWorlds = [...worlds.live, ...worlds.repo];
-    cachedWorlds = allWorlds;
-    const worldsGrid = document.getElementById('worldsGrid');
-    worldsGrid.setAttribute('aria-busy', 'false');
-    worldsGrid.innerHTML = allWorlds.length
-      ? allWorlds.map((w, i) => renderWorldCard(w, backups.backups, i)).join('')
-      : emptyState('No worlds found', 'Add a world folder to this repository or your Minecraft saves folder, then refresh.', '<button type="button" class="btn btn-secondary btn-sm" onclick="loadAll()">Refresh</button>');
+function renderWorlds() {
+  if (!_worldsData) return;
+  const allWorlds = [..._worldsData.live, ..._worldsData.repo];
+  cachedWorlds = allWorlds;
+  const worldsGrid = document.getElementById('worldsGrid');
+  worldsGrid.setAttribute('aria-busy', 'false');
+  worldsGrid.innerHTML = allWorlds.length
+    ? allWorlds.map((w, idx) => renderWorldCard(w, _backupsData?.backups || [], idx)).join('')
+    : emptyState('No worlds found', 'Add a world folder to this repository or your Minecraft saves folder, then refresh.', retryButtonHtml());
+}
 
-    const autoSel = document.getElementById('autoWorld');
-    autoSel.innerHTML = allWorlds.map((w) => {
-      const val = `${w.source}|${w.name}`;
-      const cur = `${status.autobackup.source}|${status.autobackup.world_name}`;
-      const sourceLabel = w.source === 'repo' ? 'Repository' : 'Live saves';
-      return `<option value="${escapeHtml(val)}" ${val === cur ? 'selected' : ''}>${escapeHtml(w.name)} · ${sourceLabel}</option>`;
-    }).join('');
-    document.getElementById('autoEnabled').checked = !!status.autobackup.enabled;
-    document.getElementById('autoInterval').value = status.autobackup.interval_minutes || 30;
-    document.getElementById('autoMaxBackups').value = status.autobackup.max_backups ?? 10;
-    const savesIn = document.getElementById('savesDirInput');
-    const cloudIn = document.getElementById('cloudSyncInput');
-    if (savesIn && !savesIn.value) savesIn.value = status.autobackup.saves_dir || '';
-    if (cloudIn && !cloudIn.value) cloudIn.value = status.cloud_sync_dir || '';
+function renderSchedule() {
+  if (!_status || !_worldsData) return;
+  const status = _status;
+  const autoSel = document.getElementById('autoWorld');
+  autoSel.innerHTML = cachedWorlds.map((w) => {
+    const val = `${w.source}|${w.name}`;
+    const cur = `${status.autobackup.source}|${status.autobackup.world_name}`;
+    const sourceLabel = w.source === 'repo' ? 'Repository' : 'Live saves';
+    return `<option value="${escapeHtml(val)}" ${val === cur ? 'selected' : ''}>${escapeHtml(w.name)} · ${sourceLabel}</option>`;
+  }).join('');
+  document.getElementById('autoEnabled').checked = !!status.autobackup.enabled;
+  document.getElementById('autoInterval').value = status.autobackup.interval_minutes || 30;
+  document.getElementById('autoMaxBackups').value = status.autobackup.max_backups ?? 10;
+  const savesIn = document.getElementById('savesDirInput');
+  const cloudIn = document.getElementById('cloudSyncInput');
+  if (savesIn && !savesIn.value) savesIn.value = status.autobackup.saves_dir || '';
+  if (cloudIn && !cloudIn.value) cloudIn.value = status.cloud_sync_dir || '';
+}
 
-    const backupsList = document.getElementById('backupsList');
-    backupsList.setAttribute('aria-busy', 'false');
-    backupsList.innerHTML = backups.backups.length
-      ? backups.backups.map((b) => {
-          const st = b.analysis?.stats || {};
-          const lv = b.analysis?.level || {};
-          return `
+function renderBackupsSection() {
+  if (!_backupsData) return;
+  const backups = _backupsData.backups;
+  const backupsList = document.getElementById('backupsList');
+  backupsList.setAttribute('aria-busy', 'false');
+  backupsList.innerHTML = backups.length
+    ? backups.map((b) => {
+        const st = b.analysis?.stats || {};
+        const lv = b.analysis?.level || {};
+        return `
             <div class="list-row">
               <div class="list-main">
                 <div class="list-title">
@@ -562,43 +595,44 @@ async function loadAll() {
               </div>
             </div>
           `;
-        }).join('')
-      : emptyState('No backups yet', 'Back up any world from the Overview tab to create a compressed .zip here.', '<button type="button" class="btn btn-secondary btn-sm" onclick="switchTab(\'overview\')">Go to Overview</button>');
+      }).join('')
+    : emptyState('No backups yet', 'Back up any world from the Overview tab to create a compressed .zip here.', '<button type="button" class="btn btn-secondary btn-sm" onclick="switchTab(\'overview\')">Go to Overview</button>');
 
-    const diffA = document.getElementById('diffA');
-    const diffB = document.getElementById('diffB');
-    if (diffA && diffB) {
-      const opts = backups.backups.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.world_name)} · ${escapeHtml(b.archive_size_mb)} MB · ${escapeHtml(formatDate(b.created_at))}</option>`).join('');
-      diffA.innerHTML = opts;
-      diffB.innerHTML = opts;
-      if (backups.backups.length >= 2) diffA.selectedIndex = 1;
-    }
+  const diffA = document.getElementById('diffA');
+  const diffB = document.getElementById('diffB');
+  if (diffA && diffB) {
+    const opts = backups.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.world_name)} · ${escapeHtml(b.archive_size_mb)} MB · ${escapeHtml(formatDate(b.created_at))}</option>`).join('');
+    diffA.innerHTML = opts;
+    diffB.innerHTML = opts;
+    if (backups.length >= 2) diffA.selectedIndex = 1;
+  }
+}
 
-    const ecEl = document.getElementById('eaglercraftList');
-    if (ecEl) {
-      ecEl.setAttribute('aria-busy', 'false');
-      const ecItems = ec.backups || [];
-      ecEl.innerHTML = ecItems.length
-        ? ecItems.map((item) => {
-            const lv = item.analysis?.level || {};
-            const reg = item.analysis?.regions || {};
-            const inv = (lv.inventory_preview || []).slice(0, 8);
-            const spawn = Array.isArray(lv.spawn) ? lv.spawn.join(', ') : '—';
-            const diffTxt = item.size_diff_mb != null ? ` (${item.size_diff_mb > 0 ? '+' : ''}${item.size_diff_mb} MB)` : '';
-            const sizeText = `${item.epk_size_mb ?? '—'} MB .epk vs ${item.zip_size_mb ?? '—'} MB .zip${diffTxt}`;
-            const details = [
-              ['Engine', escapeHtml(lv.version || 'Eaglercraft 1.8.x'), ''],
-              ['Seed', escapeHtml(lv.seed || '—'), 'mono'],
-              ['Mode', `${escapeHtml(lv.game_mode || 'Survival')} · ${escapeHtml(lv.difficulty || 'Normal')}`, ''],
-              ['Spawn', escapeHtml(spawn), 'mono'],
-              ['Day', lv.minecraft_days ?? '—', ''],
-              ['XP level', lv.player_xp_level ?? 0, ''],
-              ['Health', lv.player_health ?? '—', ''],
-              ['Position', lv.player_pos ? lv.player_pos.join(', ') : '—', 'mono'],
-              ['Overworld regions', reg.overworld ?? 0, ''],
-              ['Size', escapeHtml(sizeText), ''],
-            ];
-            return `
+function renderEaglerSection(ecItems) {
+  const ecEl = document.getElementById('eaglercraftList');
+  if (!ecEl) return;
+  ecEl.setAttribute('aria-busy', 'false');
+  ecEl.innerHTML = ecItems.length
+    ? ecItems.map((item) => {
+        const lv = item.analysis?.level || {};
+        const reg = item.analysis?.regions || {};
+        const inv = (lv.inventory_preview || []).slice(0, 8);
+        const spawn = Array.isArray(lv.spawn) ? lv.spawn.join(', ') : '—';
+        const diffTxt = item.size_diff_mb != null ? ` (${item.size_diff_mb > 0 ? '+' : ''}${item.size_diff_mb} MB)` : '';
+        const sizeText = `${item.epk_size_mb ?? '—'} MB .epk vs ${item.zip_size_mb ?? '—'} MB .zip${diffTxt}`;
+        const details = [
+          ['Engine', escapeHtml(lv.version || 'Eaglercraft 1.8.x'), ''],
+          ['Seed', escapeHtml(lv.seed || '—'), 'mono'],
+          ['Mode', `${escapeHtml(lv.game_mode || 'Survival')} · ${escapeHtml(lv.difficulty || 'Normal')}`, ''],
+          ['Spawn', escapeHtml(spawn), 'mono'],
+          ['Day', lv.minecraft_days ?? '—', ''],
+          ['XP level', lv.player_xp_level ?? 0, ''],
+          ['Health', lv.player_health ?? '—', ''],
+          ['Position', lv.player_pos ? lv.player_pos.join(', ') : '—', 'mono'],
+          ['Overworld regions', reg.overworld ?? 0, ''],
+          ['Size', escapeHtml(sizeText), ''],
+        ];
+        return `
               <div class="list-row ec-row">
                 <div class="ec-head">
                   <div class="list-title">
@@ -618,14 +652,16 @@ async function loadAll() {
                 ${inv.length ? `<div><span class="meta-label">Inventory preview</span><p class="meta-values">${itemList(inv)}</p></div>` : ''}
               </div>
             `;
-          }).join('')
-        : emptyState('No Eaglercraft backups', 'Exports from lemon-web.net placed in eaglercraft_backups/ will appear here.');
-    }
+      }).join('')
+    : emptyState('No Eaglercraft backups', 'Exports from lemon-web.net placed in eaglercraft_backups/ will appear here.');
+}
 
-    const gitHistoryEl = document.getElementById('gitHistory');
-    gitHistoryEl.setAttribute('aria-busy', 'false');
-    gitHistoryEl.innerHTML = git.commits.length
-      ? git.commits.map((c) => `
+function renderGitSection(commits) {
+  const gitHistoryEl = document.getElementById('gitHistory');
+  if (!gitHistoryEl) return;
+  gitHistoryEl.setAttribute('aria-busy', 'false');
+  gitHistoryEl.innerHTML = commits.length
+    ? commits.map((c) => `
           <div class="list-row">
             <div class="git-main">
               <code class="git-hash mono">${escapeHtml(c.hash)}</code>
@@ -637,19 +673,88 @@ async function loadAll() {
             </div>
           </div>
         `).join('')
-      : emptyState('No Git history found', 'Commits on main will appear here once this repository has history.');
+    : emptyState('No Git history found', 'Commits on main will appear here once this repository has history.');
 
-    const gitHint = document.getElementById('gitHint');
-    if (gitHint) {
-      gitHint.textContent = git.commits.length
-        ? `${git.commits.length} commit${git.commits.length === 1 ? '' : 's'} on main — restore any without switching branches`
-        : 'Restore any commit without switching branches';
-    }
+  const gitHint = document.getElementById('gitHint');
+  if (gitHint) {
+    gitHint.textContent = commits.length
+      ? `${commits.length} commit${commits.length === 1 ? '' : 's'} on main — restore any without switching branches`
+      : 'Restore any commit without switching branches';
+  }
+}
+
+async function _loadStatus() {
+  _status = await api('/api/status');
+  renderMetrics();
+  renderSchedule();
+}
+
+async function _loadWorlds() {
+  try {
+    _worldsData = await api('/api/worlds');
+    renderWorlds();
+    renderSchedule();
   } catch (err) {
-    showToast(err.message, 'error');
-    const worldsGrid = document.getElementById('worldsGrid');
-    if (worldsGrid && worldsGrid.querySelector('.skeleton-card')) {
-      worldsGrid.innerHTML = emptyState('Couldn’t load your worlds', 'The dashboard server didn’t respond. Check that it is running, then try again.', '<button type="button" class="btn btn-secondary btn-sm" onclick="loadAll()">Retry</button>');
+    if (!_worldsData) {
+      const worldsGrid = document.getElementById('worldsGrid');
+      worldsGrid.setAttribute('aria-busy', 'false');
+      worldsGrid.innerHTML = emptyState('Couldn’t load your worlds', 'The dashboard server didn’t respond. Check that it is running, then try again.', retryButtonHtml());
+    }
+    throw err;
+  }
+}
+
+async function _loadBackups() {
+  try {
+    _backupsData = await api('/api/backups');
+    renderBackupsSection();
+    renderWorlds();
+    renderMetrics();
+  } catch (err) {
+    if (!_backupsData) {
+      const backupsList = document.getElementById('backupsList');
+      backupsList.setAttribute('aria-busy', 'false');
+      backupsList.innerHTML = emptyState('Couldn’t load backups', 'The archive list could not be loaded.', retryButtonHtml());
+    }
+    throw err;
+  }
+}
+
+async function _loadEagler() {
+  try {
+    const ec = await api('/api/eaglercraft');
+    renderEaglerSection(ec.backups || []);
+  } catch (err) {
+    const ecEl = document.getElementById('eaglercraftList');
+    if (ecEl && ecEl.querySelector('.sk')) {
+      ecEl.setAttribute('aria-busy', 'false');
+      ecEl.innerHTML = emptyState('Couldn’t load Eaglercraft backups', 'The eaglercraft_backups/ folder could not be scanned.', retryButtonHtml());
+    }
+    throw err;
+  }
+}
+
+async function _loadGit() {
+  try {
+    const git = await api('/api/git/history');
+    renderGitSection(git.commits || []);
+  } catch (err) {
+    const gitEl = document.getElementById('gitHistory');
+    if (gitEl && gitEl.querySelector('.sk')) {
+      gitEl.setAttribute('aria-busy', 'false');
+      gitEl.innerHTML = emptyState('Couldn’t load Git history', 'git log could not be read.', retryButtonHtml());
+    }
+    throw err;
+  }
+}
+
+async function loadAll() {
+  refreshBtn.classList.add('spinning');
+  try {
+    const results = await Promise.allSettled([_loadStatus(), _loadWorlds(), _loadBackups(), _loadEagler(), _loadGit()]);
+    const failed = results.find((r) => r.status === 'rejected');
+    if (failed) {
+      showToast(failed.reason?.message || 'Some dashboard data could not be loaded.', 'error');
     }
   } finally {
     refreshBtn.classList.remove('spinning');
@@ -659,7 +764,10 @@ async function loadAll() {
 
 document.getElementById('autoForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const [source, world_name] = (document.getElementById('autoWorld').value || 'live|').split('|');
+  const rawWorld = document.getElementById('autoWorld').value || 'live|';
+  const sepIdx = rawWorld.indexOf('|');
+  const source = sepIdx === -1 ? 'live' : rawWorld.slice(0, sepIdx);
+  const world_name = sepIdx === -1 ? rawWorld : rawWorld.slice(sepIdx + 1);
   try {
     await api('/api/autobackup', {
       method: 'POST',

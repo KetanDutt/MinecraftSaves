@@ -65,8 +65,10 @@ if defined HAS_REQS (
     echo No external packages required - uses Python stdlib.
 )
 
-echo [3/3] Starting dashboard at http://127.0.0.1:8765 ...
-start "" "http://127.0.0.1:8765"
+set "MC_PORT=8765"
+if defined PORT set "MC_PORT=%PORT%"
+echo [3/3] Starting dashboard at http://127.0.0.1:%MC_PORT% ...
+start "" "http://127.0.0.1:%MC_PORT%"
 if "%VENV_PY%"=="py -3" (
     py -3 server.py --reload
 ) else (
