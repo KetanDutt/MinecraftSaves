@@ -7,8 +7,6 @@ level.dat_old
 backups/*.zip
 backups/*.7z
 backups/*.tar.gz
-eaglercraft_backups/*.zip
-eaglercraft_backups/*.epk
 
 # Python / backend runtime
 __pycache__/
