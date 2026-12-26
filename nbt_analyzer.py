@@ -26,6 +26,9 @@ TAG_COMPOUND = 10
 TAG_INT_ARRAY = 11
 TAG_LONG_ARRAY = 12
 
+MAX_NBT_DEPTH = 128
+MAX_DECOMPRESSED_NBT_BYTES = 32 * 1024 * 1024  # level.dat / player .dat are a few KB in practice
+
 GAME_MODES = {0: "Survival", 1: "Creative", 2: "Adventure", 3: "Spectator"}
 DIFFICULTIES = {0: "Peaceful", 1: "Easy", 2: "Normal", 3: "Hard"}
 
@@ -35,6 +38,8 @@ class _Reader:
         self.buf = io.BytesIO(data)
 
     def read(self, n: int) -> bytes:
+        if n < 0:
+            raise ValueError(f"Negative read length: {n}")
         b = self.buf.read(n)
         if len(b) < n:
             raise EOFError("Unexpected end of NBT data")
@@ -68,7 +73,9 @@ class _Reader:
         length = self.ushort()
         return self.read(length).decode("utf-8", errors="replace")
 
-    def read_payload(self, tag_type: int) -> Any:
+    def read_payload(self, tag_type: int, depth: int = 0) -> Any:
+        if depth > MAX_NBT_DEPTH:
+            raise ValueError("NBT nesting too deep")
         if tag_type == TAG_BYTE:
             return self.byte()
         if tag_type == TAG_SHORT:
@@ -83,6 +90,8 @@ class _Reader:
             return self.double()
         if tag_type == TAG_BYTE_ARRAY:
             length = self.int()
+            if length < 0:
+                raise ValueError(f"Negative byte-array length: {length}")
             self.read(length)
             return f"<byte[{length}]>"
         if tag_type == TAG_STRING:
@@ -90,7 +99,9 @@ class _Reader:
         if tag_type == TAG_LIST:
             elem_type = self.ubyte()
             length = self.int()
-            return [self.read_payload(elem_type) for _ in range(max(0, length))]
+            if length < 0:
+                raise ValueError(f"Negative list length: {length}")
+            return [self.read_payload(elem_type, depth + 1) for _ in range(length)]
         if tag_type == TAG_COMPOUND:
             out: dict[str, Any] = {}
             while True:
@@ -98,13 +109,17 @@ class _Reader:
                 if t == TAG_END:
                     break
                 name = self.string()
-                out[name] = self.read_payload(t)
+                out[name] = self.read_payload(t, depth + 1)
             return out
         if tag_type == TAG_INT_ARRAY:
             length = self.int()
+            if length < 0:
+                raise ValueError(f"Negative int-array length: {length}")
             return list(struct.unpack(f">{length}i", self.read(4 * length)))
         if tag_type == TAG_LONG_ARRAY:
             length = self.int()
+            if length < 0:
+                raise ValueError(f"Negative long-array length: {length}")
             self.read(8 * length)
             return f"<long[{length}]>"
         raise ValueError(f"Unknown NBT tag type: {tag_type}")
@@ -113,7 +128,10 @@ class _Reader:
 def parse_nbt_bytes(raw: bytes) -> dict[str, Any]:
     """Parse gzipped or uncompressed NBT bytes into a Python dict."""
     if raw[:2] == b"\x1f\x8b":
-        raw = gzip.decompress(raw)
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+            raw = gz.read(MAX_DECOMPRESSED_NBT_BYTES + 1)
+        if len(raw) > MAX_DECOMPRESSED_NBT_BYTES:
+            raise ValueError("Decompressed NBT exceeds size limit")
     reader = _Reader(raw)
     root_type = reader.ubyte()
     if root_type != TAG_COMPOUND:
@@ -150,15 +168,26 @@ def _summarize_advancements(adv_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _summarize_stats(stats_data: dict[str, Any]) -> dict[str, Any]:
-    stats = stats_data.get("stats", {})
-    custom = stats.get("minecraft:custom", {})
-    mined = stats.get("minecraft:mined", {})
-    killed = stats.get("minecraft:killed", {})
-    crafted = stats.get("minecraft:crafted", {})
+def _num(v: Any) -> float:
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
 
-    top_mined = sorted(mined.items(), key=lambda kv: kv[1], reverse=True)[:5]
-    top_killed = sorted(killed.items(), key=lambda kv: kv[1], reverse=True)[:5]
+
+def _summarize_stats(stats_data: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(stats_data, dict):
+        return {
+            "play_time_ticks": 0, "play_time": "0m", "deaths": 0, "mob_kills": 0,
+            "jump_count": 0, "damage_dealt": 0, "damage_taken": 0, "walk_km": 0.0,
+            "sprint_km": 0.0, "blocks_mined_total": 0, "items_crafted_total": 0,
+            "top_mined": [], "top_killed": [],
+        }
+    stats = stats_data.get("stats", {}) if isinstance(stats_data.get("stats", {}), dict) else {}
+    custom = stats.get("minecraft:custom", {}) if isinstance(stats.get("minecraft:custom", {}), dict) else {}
+    mined = stats.get("minecraft:mined", {}) if isinstance(stats.get("minecraft:mined", {}), dict) else {}
+    killed = stats.get("minecraft:killed", {}) if isinstance(stats.get("minecraft:killed", {}), dict) else {}
+    crafted = stats.get("minecraft:crafted", {}) if isinstance(stats.get("minecraft:crafted", {}), dict) else {}
+
+    top_mined = sorted(mined.items(), key=lambda kv: _num(kv[1]), reverse=True)[:5]
+    top_killed = sorted(killed.items(), key=lambda kv: _num(kv[1]), reverse=True)[:5]
 
     return {
         "play_time_ticks": custom.get("minecraft:play_time", 0),
@@ -170,8 +199,8 @@ def _summarize_stats(stats_data: dict[str, Any]) -> dict[str, Any]:
         "damage_taken": custom.get("minecraft:damage_taken", 0),
         "walk_km": round(custom.get("minecraft:walk_one_cm", 0) / 100000, 1),
         "sprint_km": round(custom.get("minecraft:sprint_one_cm", 0) / 100000, 1),
-        "blocks_mined_total": sum(mined.values()),
-        "items_crafted_total": sum(crafted.values()),
+        "blocks_mined_total": sum(_num(v) for v in mined.values()),
+        "items_crafted_total": sum(_num(v) for v in crafted.values()),
         "top_mined": [{"id": k.replace("minecraft:", ""), "count": v} for k, v in top_mined],
         "top_killed": [{"id": k.replace("minecraft:", ""), "count": v} for k, v in top_killed],
     }
@@ -182,8 +211,12 @@ def _extract_level_summary(level_nbt: dict[str, Any]) -> dict[str, Any]:
     version = data.get("Version", {})
     world_gen = data.get("WorldGenSettings", {})
     player = data.get("Player", {})
+    if not isinstance(player, dict):
+        player = {}
 
     inventory = player.get("Inventory", [])
+    if not isinstance(inventory, list):
+        inventory = []
     notable_items: list[dict[str, Any]] = []
     for item in inventory[:40]:
         if isinstance(item, dict) and "id" in item:
@@ -369,28 +402,43 @@ def analyze_world_zip(zip_path: Path) -> dict[str, Any]:
             level_entry = None
             stats_entry = None
             adv_entry = None
+            level_candidates: list[str] = []
             for n in names:
                 norm = n.replace("\\", "/")
                 if norm.endswith("/level.dat") or norm == "level.dat":
-                    level_entry = n
+                    level_candidates.append(n)
                 elif "/stats/" in norm and norm.endswith(".json") and stats_entry is None:
                     stats_entry = n
                 elif "/advancements/" in norm and norm.endswith(".json") and adv_entry is None:
                     adv_entry = n
                 elif norm.endswith(".mca") and "/region/" in norm:
-                    if "/DIM-1/region/" in norm:
+                    if "/DIM-1/region/" in norm or "/the_nether/region/" in norm:
                         summary["regions"]["nether"] += 1
-                    elif "/DIM1/region/" in norm:
+                    elif "/DIM1/region/" in norm or "/the_end/region/" in norm:
                         summary["regions"]["end"] += 1
                     else:
                         summary["regions"]["overworld"] += 1
 
+            # Shallowest level.dat is the world root; deeper ones are nested copies.
+            if level_candidates:
+                level_entry = min(level_candidates, key=lambda n: n.replace("\\", "/").count("/"))
+
+            # Parse each section independently so one corrupt entry cannot mask the rest.
             if level_entry:
-                summary["level"] = _extract_level_summary(parse_nbt_bytes(zf.read(level_entry)))
+                try:
+                    summary["level"] = _extract_level_summary(parse_nbt_bytes(zf.read(level_entry)))
+                except Exception as exc:
+                    summary["level"] = {"error": str(exc)}
             if stats_entry:
-                summary["stats"] = _summarize_stats(json.loads(zf.read(stats_entry).decode("utf-8")))
+                try:
+                    summary["stats"] = _summarize_stats(json.loads(zf.read(stats_entry).decode("utf-8")))
+                except Exception:
+                    pass
             if adv_entry:
-                summary["advancements"] = _summarize_advancements(json.loads(zf.read(adv_entry).decode("utf-8")))
+                try:
+                    summary["advancements"] = _summarize_advancements(json.loads(zf.read(adv_entry).decode("utf-8")))
+                except Exception:
+                    pass
     except Exception as exc:
         summary["error"] = str(exc)
 

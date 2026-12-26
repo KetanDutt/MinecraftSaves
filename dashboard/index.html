@@ -3,39 +3,39 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Local dashboard for Minecraft world backups, analysis, and safe restore." />
   <title>Minecraft Saves — Backup Manager</title>
   <link rel="stylesheet" href="/styles.css" />
-  <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11/dist/sweetalert2.all.min.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/>
             <path d="m3.3 7 8.7 5 8.7-5"/>
             <path d="M12 22V12"/>
           </svg>
         </div>
-        <div>
+        <div class="brand-text">
           <h1>Minecraft Saves</h1>
-          <p>World analyzer, compressed backups &amp; safe restore</p>
+          <p>Compressed backups, world analysis &amp; safe restore</p>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <nav class="segmented" role="tablist" aria-label="Dashboard sections">
+        <nav class="segmented" role="tablist" aria-label="Dashboard sections" id="tablist">
           <div class="seg-indicator" id="segIndicator" aria-hidden="true"></div>
-          <button class="seg-btn active" role="tab" aria-selected="true" data-tab="overview">Overview</button>
-          <button class="seg-btn" role="tab" aria-selected="false" data-tab="backups">Backups</button>
-          <button class="seg-btn" role="tab" aria-selected="false" data-tab="history">Git History</button>
+          <button class="seg-btn active" role="tab" id="tabbtn-overview" aria-controls="tab-overview" aria-selected="true" data-tab="overview">Overview</button>
+          <button class="seg-btn" role="tab" id="tabbtn-backups" aria-controls="tab-backups" aria-selected="false" tabindex="-1" data-tab="backups">Backups</button>
+          <button class="seg-btn" role="tab" id="tabbtn-history" aria-controls="tab-history" aria-selected="false" tabindex="-1" data-tab="history">Git history</button>
         </nav>
 
-        <button id="backupNowBtn" class="btn btn-primary" type="button">Backup Now</button>
+        <button id="backupNowBtn" class="btn btn-primary" type="button">New backup</button>
 
         <button id="refreshBtn" class="btn btn-secondary icon-btn" title="Refresh data" aria-label="Refresh data">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/>
             <path d="M21 3v5h-5"/>
           </svg>
@@ -45,140 +45,164 @@
   </header>
 
   <main class="container">
-    <!-- Top Metrics Strip -->
-    <section class="metrics" aria-label="Repository metrics">
+    <noscript>
+      <section class="section"><p class="empty-state"><strong>JavaScript is required</strong><span>This dashboard loads your worlds, backups, and Git history in the browser.</span></p></section>
+    </noscript>
+
+    <!-- Summary strip -->
+    <section class="metrics" aria-label="Repository summary">
       <div class="metric">
-        <span class="metric-label">Legacy .git Size</span>
+        <span class="metric-label">Git history</span>
         <strong class="metric-value tabular" id="gitSize">—</strong>
-        <span class="metric-sub">Full history preserved</span>
+        <span class="metric-sub">Legacy history, intact</span>
       </div>
       <div class="metric">
-        <span class="metric-label">Compressed Backups</span>
+        <span class="metric-label">Backups</span>
         <strong class="metric-value tabular" id="backupsSize">—</strong>
         <span class="metric-sub" id="backupsCount">0 archives</span>
       </div>
       <div class="metric">
-        <span class="metric-label">Auto-Backup</span>
+        <span class="metric-label">Auto-backup</span>
         <strong class="metric-value" id="autoStatus">Off</strong>
         <span class="metric-sub" id="autoSub">Manual mode</span>
       </div>
       <div class="metric">
-        <span class="metric-label">Minecraft Saves</span>
+        <span class="metric-label">Saves folder</span>
         <strong class="metric-value" id="mcState">Checking</strong>
         <span class="metric-sub mono" id="mcPath">—</span>
       </div>
     </section>
 
     <!-- Tab: Overview -->
-    <div class="tab-panel active" id="tab-overview">
-      <section class="section">
+    <div class="tab-panel active" id="tab-overview" role="tabpanel" aria-labelledby="tabbtn-overview" tabindex="0">
+      <section class="section plain" aria-labelledby="worldsTitle">
         <div class="section-header">
-          <h2>Worlds</h2>
+          <h2 id="worldsTitle">Worlds</h2>
           <span class="section-hint">Parsed from level.dat, stats &amp; advancements</span>
         </div>
-        <div id="worldsGrid" class="worlds-grid">
-          <div class="empty-state">Loading worlds…</div>
+        <div id="worldsGrid" class="worlds-grid" aria-busy="true">
+          <div class="world-card skeleton-card" aria-hidden="true">
+            <div class="world-head"><div class="sk sk-icon"></div><div class="sk-stack"><div class="sk sk-title w60"></div><div class="sk w40"></div></div></div>
+            <div class="sk sk-block"></div>
+            <div class="sk sk-block short"></div>
+          </div>
+          <div class="world-card skeleton-card" aria-hidden="true">
+            <div class="world-head"><div class="sk sk-icon"></div><div class="sk-stack"><div class="sk sk-title w40"></div><div class="sk w70"></div></div></div>
+            <div class="sk sk-block"></div>
+            <div class="sk sk-block short"></div>
+          </div>
         </div>
       </section>
 
-      <section class="section">
+      <section class="section" aria-labelledby="scheduleTitle">
         <div class="section-header">
-          <h2>Auto-Backup Schedule &amp; Paths</h2>
+          <h2 id="scheduleTitle">Auto-backup schedule &amp; paths</h2>
           <div class="row-actions">
-            <button type="button" class="btn btn-ghost" onclick="openFolder('saves')">Open Saves Folder</button>
-            <button type="button" class="btn btn-ghost" onclick="openFolder('backups')">Open Backups Folder</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="openFolder('saves')">Open saves folder</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="openFolder('backups')">Open backups folder</button>
           </div>
         </div>
-        <form id="autoForm" class="auto-form">
-          <label class="switch">
-            <input type="checkbox" id="autoEnabled" />
-            <span class="switch-track" aria-hidden="true"></span>
-            <span>Enable</span>
+        <form id="autoForm" class="form-row">
+          <label class="switch-field">
+            <span class="field-label">Automatic backups</span>
+            <span class="switch">
+              <input type="checkbox" id="autoEnabled" />
+              <span class="switch-track" aria-hidden="true"></span>
+            </span>
           </label>
-          <label class="field">
-            Target world
+          <label class="field field-grow">
+            <span class="field-label">Target world</span>
             <select id="autoWorld"></select>
           </label>
-          <label class="field">
-            Interval (min)
+          <label class="field field-sm">
+            <span class="field-label">Interval (min)</span>
             <input type="number" id="autoInterval" min="1" max="1440" value="30" />
           </label>
-          <label class="field">
-            Keep latest (0 = all)
+          <label class="field field-sm">
+            <span class="field-label">Keep latest (0 = all)</span>
             <input type="number" id="autoMaxBackups" min="0" max="100" value="10" />
           </label>
-          <button type="submit" class="btn btn-primary">Save Schedule</button>
+          <button type="submit" class="btn btn-primary">Save schedule</button>
         </form>
-        <form id="pathsForm" class="auto-form" style="margin-top:16px;padding-top:16px;border-top:1px solid var(--border)">
-          <label class="field" style="flex:1;min-width:240px">
-            Custom Minecraft / TLauncher saves path
-            <input type="text" id="savesDirInput" placeholder="Auto-detected if blank" />
+        <form id="pathsForm" class="form-row form-divider">
+          <label class="field field-grow">
+            <span class="field-label">Custom Minecraft / TLauncher saves path</span>
+            <input type="text" id="savesDirInput" placeholder="Auto-detected if blank" autocomplete="off" spellcheck="false" />
           </label>
-          <label class="field" style="flex:1;min-width:240px">
-            Cloud sync copy folder (Google Drive / OneDrive)
-            <input type="text" id="cloudSyncInput" placeholder="Optional post-backup copy path" />
+          <label class="field field-grow">
+            <span class="field-label">Cloud sync copy folder</span>
+            <input type="text" id="cloudSyncInput" placeholder="Google Drive / OneDrive folder (optional)" autocomplete="off" spellcheck="false" />
           </label>
-          <button type="submit" class="btn btn-secondary">Save Paths</button>
+          <button type="submit" class="btn btn-secondary">Save paths</button>
         </form>
       </section>
     </div>
 
     <!-- Tab: Backups -->
-    <div class="tab-panel" id="tab-backups">
-      <section class="section">
+    <div class="tab-panel" id="tab-backups" role="tabpanel" aria-labelledby="tabbtn-backups" tabindex="0">
+      <section class="section" aria-labelledby="archivesTitle">
         <div class="section-header">
-          <h2>Compressed Archives</h2>
-          <span class="section-hint">Stored locally in backups/ (ignored by Git)</span>
+          <h2 id="archivesTitle">Compressed archives</h2>
+          <span class="section-hint">Stored locally in backups/ — ignored by Git</span>
         </div>
-        <div id="backupsList" class="list">
-          <div class="empty-state">No compressed backups yet.</div>
+        <div id="backupsList" class="list" aria-busy="true">
+          <div class="sk sk-row" aria-hidden="true"></div>
+          <div class="sk sk-row" aria-hidden="true"></div>
         </div>
       </section>
 
-      <section class="section">
+      <section class="section" aria-labelledby="diffTitle">
         <div class="section-header">
-          <h2>Compare Backups (World Diff)</h2>
-          <span class="section-hint">Compare playtime, deaths, blocks mined, advancements &amp; regions</span>
+          <h2 id="diffTitle">Compare backups</h2>
+          <span class="section-hint">What changed between two snapshots — playtime, deaths, mined blocks, advancements, regions</span>
         </div>
-        <div class="auto-form">
-          <label class="field" style="flex:1;min-width:200px">
-            Snapshot A (older)
+        <div class="form-row">
+          <label class="field field-grow">
+            <span class="field-label">Older snapshot</span>
             <select id="diffA"></select>
           </label>
-          <label class="field" style="flex:1;min-width:200px">
-            Snapshot B (newer)
+          <label class="field field-grow">
+            <span class="field-label">Newer snapshot</span>
             <select id="diffB"></select>
           </label>
           <button type="button" class="btn btn-secondary" onclick="runDiff()">Compare</button>
         </div>
-        <div id="diffResult" class="list-meta tabular" style="margin-top:12px"></div>
+        <div id="diffResult" class="diff-result">
+          <p class="diff-placeholder">Choose two snapshots, then Compare. Deltas show what changed in the newer one.</p>
+        </div>
       </section>
 
-      <section class="section">
+      <section class="section" aria-labelledby="eaglerTitle">
         <div class="section-header">
-          <h2>Web / Eaglercraft Backups</h2>
+          <h2 id="eaglerTitle">Web / Eaglercraft backups</h2>
           <span class="section-hint">From lemon-web.net HTML5 Minecraft (eaglercraft_backups/)</span>
         </div>
-        <div id="eaglercraftList" class="list">
-          <div class="empty-state">No Eaglercraft backups found.</div>
+        <div id="eaglercraftList" class="list" aria-busy="true">
+          <div class="sk sk-row" aria-hidden="true"></div>
         </div>
       </section>
     </div>
 
     <!-- Tab: Git History -->
-    <div class="tab-panel" id="tab-history">
-      <section class="section">
+    <div class="tab-panel" id="tab-history" role="tabpanel" aria-labelledby="tabbtn-history" tabindex="0">
+      <section class="section" aria-labelledby="gitTitle">
         <div class="section-header">
-          <h2>Legacy Git Timeline</h2>
-          <span class="section-hint">All 19 commits remain intact on main</span>
+          <h2 id="gitTitle">Legacy Git timeline</h2>
+          <span class="section-hint" id="gitHint">Restore any commit without switching branches</span>
         </div>
-        <div id="gitHistory" class="list"></div>
+        <div id="gitHistory" class="list" aria-busy="true">
+          <div class="sk sk-row" aria-hidden="true"></div>
+          <div class="sk sk-row" aria-hidden="true"></div>
+          <div class="sk sk-row" aria-hidden="true"></div>
+        </div>
       </section>
     </div>
+
+    <footer class="site-foot">Runs locally — your worlds stay on this machine.</footer>
   </main>
 
-  <!-- In-page Glass Modal -->
-  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <!-- Modal -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalDesc">
     <div class="modal">
       <h3 id="modalTitle">Confirm</h3>
       <p id="modalDesc"></p>

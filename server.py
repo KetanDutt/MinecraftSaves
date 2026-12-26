@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 import json
 import logging
 import mimetypes
@@ -11,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -19,6 +19,7 @@ import zipfile
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from email.utils import formatdate, parsedate_to_datetime
 from typing import Any
 
 from app.config import (
@@ -33,6 +34,7 @@ from app.config import (
     MANIFEST_PATH,
     PORT,
     REPO_ROOT,
+    VERSION,
 )
 from nbt_analyzer import analyze_world_dir, analyze_world_zip
 
@@ -44,22 +46,153 @@ _WORLD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _ZIP_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _DIR_SIZE_CACHE: dict[str, tuple[float, float]] = {}
 _JOBS: dict[str, dict[str, Any]] = {}
+MAX_JSON_BODY_BYTES = 1_000_000
+_MAX_JOBS = 50
+
+
+def load_manifest() -> list[dict[str, Any]]:
+    data = load_json(MANIFEST_PATH, [])
+    if not isinstance(data, list):
+        return []
+    return [m for m in data if isinstance(m, dict)]
+
+
+def _resolve_direct_child(base: Path, filename: str, suffixes: tuple[str, ...] | None = None) -> Path:
+    name = (filename or "").strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        raise ValueError("Invalid file name")
+    if suffixes and not name.lower().endswith(suffixes):
+        raise ValueError("Invalid file type")
+    resolved_base = base.resolve()
+    candidate = (resolved_base / name).resolve()
+    if candidate.parent != resolved_base:
+        raise ValueError("Invalid file path")
+    return candidate
+
+
+def _validate_target_name(name: str | None) -> str:
+    dest = (name or "").strip()
+    if not dest or dest in (".", "..") or "/" in dest or "\\" in dest or "\x00" in dest:
+        raise ValueError("Invalid target world name")
+    return dest
+
+
+def _unique_archive_name(safe_name: str, ts: str) -> str:
+    candidate = f"{safe_name}__{ts}.zip"
+    n = 2
+    while (BACKUPS_DIR / candidate).exists():
+        candidate = f"{safe_name}__{ts}-{n}.zip"
+        n += 1
+    return candidate
+
+
+def _safe_member_rel(rel: str) -> str | None:
+    rel = (rel or "").replace("\\", "/").strip()
+    if not rel or rel.startswith(("/", "\\")):
+        return None
+    if len(rel) >= 2 and rel[1] == ":" and rel[0].isalpha():
+        return None
+    parts = [part for part in Path(rel).parts if part not in ("", ".")]
+    if not parts or any(part == ".." for part in parts):
+        return None
+    return "/".join(parts)
+
+
+def _finalize_restore(staged: Path, saves_dir: Path, dest_name: str, safety_backup: bool, safety_note: str) -> tuple[Path, str | None]:
+    # Stage was fully written+verified by caller. Only now may the old world go.
+    dest_dir = saves_dir / dest_name
+    try:
+        pre_backup_id = None
+        if dest_dir.is_symlink() or dest_dir.is_file():
+            dest_dir.unlink()
+        elif dest_dir.exists():
+            if safety_backup and (dest_dir / "level.dat").is_file():
+                pre_backup_id = create_backup("live", dest_name, note=safety_note)["id"]
+            shutil.rmtree(dest_dir)
+        os.replace(staged, dest_dir)
+        return dest_dir, pre_backup_id
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+
+
+def _prune_jobs_locked() -> None:
+    if len(_JOBS) <= _MAX_JOBS:
+        return
+    for job_id in list(_JOBS.keys()):
+        if len(_JOBS) <= _MAX_JOBS:
+            break
+        if _JOBS[job_id].get("status") in ("done", "error"):
+            del _JOBS[job_id]
+
+
+_WORLD_SIGNATURE_DIRS = (
+    "region", "DIM-1/region", "DIM1/region",
+    "dimensions/minecraft/overworld/region",
+    "dimensions/minecraft/the_nether/region",
+    "dimensions/minecraft/the_end/region",
+    "players/data", "playerdata",
+    "stats", "players/stats", "advancements", "players/advancements",
+)
+
+
+def _world_cache_signature(path: Path) -> tuple:
+    level_dat = path / "level.dat"
+    try:
+        level_ns = level_dat.stat().st_mtime_ns
+    except OSError:
+        level_ns = 0
+    parts = []
+    for rel in _WORLD_SIGNATURE_DIRS:
+        d = path / rel
+        try:
+            count = len(os.listdir(d)) if d.is_dir() else -1
+            parts.append((rel, d.stat().st_mtime_ns, count))
+        except OSError:
+            parts.append((rel, 0, -1))
+    return (level_ns, tuple(parts))
+
+
+def _open_folder_native(target: Path) -> str:
+    if hasattr(os, "startfile"):
+        os.startfile(str(target))  # type: ignore[attr-defined]
+        return "startfile"
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    if shutil.which(opener) is None:
+        raise RuntimeError(f"No folder opener available on this system (missing '{opener}')")
+    subprocess.Popen([opener, str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return opener
+
+
+def _safe_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+def _content_disposition(filename: str) -> str:
+    ascii_name = "".join(c if 32 <= ord(c) < 127 and c not in '"\\' else "_" for c in filename) or "download"
+    encoded = urllib.parse.quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
 def get_cached_zip_analysis(path: Path) -> dict[str, Any]:
     """Cache ZIP metadata analysis keyed by file mtime."""
     try:
-        mtime = path.stat().st_mtime
+        st = path.stat()
+        stamp = (st.st_mtime_ns, st.st_size)
     except OSError:
-        mtime = 0.0
+        stamp = (0, 0)
     key = str(path.resolve())
     with _STATE_LOCK:
         cached = _ZIP_CACHE.get(key)
-        if cached and cached[0] == mtime:
+        if cached and cached[0] == stamp:
             return cached[1]
     analysis = analyze_world_zip(path)
     with _STATE_LOCK:
-        _ZIP_CACHE[key] = (mtime, analysis)
+        _ZIP_CACHE[key] = (stamp, analysis)
     return analysis
 
 
@@ -77,18 +210,32 @@ def get_cached_dir_size_mb(path: Path, force: bool = False) -> float:
 
 
 def is_world_locked(world_path: Path) -> bool:
-    """Return True if session.lock appears to be held by a running Minecraft process."""
     lock_file = world_path / "session.lock"
     if not lock_file.is_file():
         return False
-    try:
-        # On Windows, Minecraft holds an exclusive/write lock preventing rename or exclusive open
+    if os.name == "nt":
+        # Windows/Minecraft: an actively-held lock blocks rename.
         tmp_name = lock_file.with_suffix(".lock.check")
-        os.rename(lock_file, tmp_name)
-        os.rename(tmp_name, lock_file)
+        try:
+            os.rename(lock_file, tmp_name)
+            os.rename(tmp_name, lock_file)
+            return False
+        except OSError:
+            return True
+    try:
+        import fcntl
+    except ImportError:
         return False
+    try:
+        with open(lock_file, "r+b") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return False
     except OSError:
-        return True
+        return False
 
 
 def list_worlds_in_commit(commit_hash: str) -> list[str]:
@@ -109,8 +256,8 @@ def list_worlds_in_commit(commit_hash: str) -> list[str]:
 
 def diff_backups(id_a: str, id_b: str) -> dict[str, Any]:
     """Compare two backup manifest entries side-by-side."""
-    manifest = load_json(MANIFEST_PATH, [])
-    by_id = {m.get("id"): m for m in manifest}
+    manifest = load_manifest()
+    by_id = {m.get("id"): m for m in manifest if m.get("id")}
     a = by_id.get(id_a)
     b = by_id.get(id_b)
     if not a or not b:
@@ -126,8 +273,8 @@ def diff_backups(id_a: str, id_b: str) -> dict[str, Any]:
     adv_b = (b.get("analysis") or {}).get("advancements") or {}
 
     return {
-        "a": {"id": a["id"], "world_name": a.get("world_name"), "created_at": a.get("created_at"), "size_mb": a.get("archive_size_mb")},
-        "b": {"id": b["id"], "world_name": b.get("world_name"), "created_at": b.get("created_at"), "size_mb": b.get("archive_size_mb")},
+        "a": {"id": a.get("id"), "world_name": a.get("world_name"), "created_at": a.get("created_at"), "size_mb": a.get("archive_size_mb")},
+        "b": {"id": b.get("id"), "world_name": b.get("world_name"), "created_at": b.get("created_at"), "size_mb": b.get("archive_size_mb")},
         "deltas": {
             "play_time_ticks": (st_b.get("play_time_ticks", 0) or 0) - (st_a.get("play_time_ticks", 0) or 0),
             "minecraft_days": (lv_b.get("minecraft_days", 0) or 0) - (lv_a.get("minecraft_days", 0) or 0),
@@ -194,13 +341,28 @@ def load_json(path: Path, default: Any) -> Any:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except Exception:
+            # Preserve the unreadable file before any later save overwrites it.
+            try:
+                shutil.copy2(path, path.with_name(path.name + ".corrupt"))
+            except OSError:
+                pass
             return default
     return default
 
 
 def save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def get_dir_size_mb(path: Path) -> float:
@@ -260,7 +422,7 @@ def create_backup(source: str, world_name: str, note: str = "", job_id: str | No
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_name = "".join(c if c.isalnum() or c in ("-", "_", " ") else "_" for c in world_name).strip()
-    archive_name = f"{safe_name}__{ts}.zip"
+    archive_name = _unique_archive_name(safe_name, ts)
     archive_path = BACKUPS_DIR / archive_name
 
     file_list: list[Path] = []
@@ -271,65 +433,84 @@ def create_backup(source: str, world_name: str, note: str = "", job_id: str | No
                 skipped += 1
                 continue
             file_list.append(Path(root) / fname)
+    file_list.sort(key=str)
 
     total = len(file_list)
     if job_id:
         with _STATE_LOCK:
             _JOBS[job_id] = {"status": "running", "files_done": 0, "total_files": total, "error": None, "result": None}
 
-    # .mca region files are already zlib-compressed by Minecraft, so store them without re-compressing
-    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-        for idx, fpath in enumerate(file_list, start=1):
-            arcname = f"{world_name}/{fpath.relative_to(world_path).as_posix()}"
-            comp = zipfile.ZIP_STORED if fpath.suffix.lower() == ".mca" else zipfile.ZIP_DEFLATED
-            zf.write(fpath, arcname, compress_type=comp)
-            if job_id and (idx % 10 == 0 or idx == total):
-                with _STATE_LOCK:
-                    _JOBS[job_id]["files_done"] = idx
+    recorded = False
+    entry: dict[str, Any] = {}
+    try:
+        # .mca region files are already zlib-compressed by Minecraft, so store them without re-compressing
+        with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            for idx, fpath in enumerate(file_list, start=1):
+                arcname = f"{world_name}/{fpath.relative_to(world_path).as_posix()}"
+                comp = zipfile.ZIP_STORED if fpath.suffix.lower() == ".mca" else zipfile.ZIP_DEFLATED
+                zf.write(fpath, arcname, compress_type=comp)
+                if job_id and (idx % 10 == 0 or idx == total):
+                    with _STATE_LOCK:
+                        if job_id in _JOBS:
+                            _JOBS[job_id]["files_done"] = idx
 
-    # Optional post-backup cloud sync copy hook
-    cfg = load_json(CONFIG_PATH, {})
-    cloud_dir_str = (cfg.get("cloud_sync_dir") or "").strip()
-    cloud_synced_to = None
-    if cloud_dir_str:
-        cloud_dir = Path(cloud_dir_str)
-        if cloud_dir.is_dir():
-            dest_zip = cloud_dir / archive_name
-            shutil.copy2(archive_path, dest_zip)
-            cloud_synced_to = str(dest_zip)
+        # Optional post-backup cloud sync copy hook (best-effort: never fail the backup)
+        cfg = load_json(CONFIG_PATH, {})
+        cloud_dir_str = (cfg.get("cloud_sync_dir") or "").strip() if isinstance(cfg, dict) else ""
+        cloud_synced_to = None
+        if cloud_dir_str:
+            cloud_dir = Path(cloud_dir_str)
+            if cloud_dir.is_dir():
+                try:
+                    dest_zip = cloud_dir / archive_name
+                    shutil.copy2(archive_path, dest_zip)
+                    cloud_synced_to = str(dest_zip)
+                except OSError as exc:
+                    log.warning("Cloud sync copy failed for %s: %s", archive_name, exc)
 
-    analysis = analyze_world_zip(archive_path)
-    entry = {
-        "id": archive_name,
-        "world_name": world_name,
-        "source": source,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "note": note,
-        "archive_file": archive_name,
-        "archive_size_mb": round(archive_path.stat().st_size / (1024 * 1024), 2),
-        "skipped_temp_files": skipped,
-        "cloud_synced_to": cloud_synced_to,
-        "github_release": None,
-        "analysis": analysis,
-    }
+        analysis = analyze_world_zip(archive_path)
+        entry = {
+            "id": archive_name,
+            "world_name": world_name,
+            "source": source,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "note": note,
+            "archive_file": archive_name,
+            "archive_size_mb": round(archive_path.stat().st_size / (1024 * 1024), 2),
+            "skipped_temp_files": skipped,
+            "cloud_synced_to": cloud_synced_to,
+            "github_release": None,
+            "analysis": analysis,
+        }
 
-    with _STATE_LOCK:
-        manifest = load_json(MANIFEST_PATH, [])
-        manifest.insert(0, entry)
-        save_json(MANIFEST_PATH, manifest)
-        _DIR_SIZE_CACHE.pop(str(BACKUPS_DIR.resolve()), None)
+        with _STATE_LOCK:
+            manifest = load_manifest()
+            manifest.insert(0, entry)
+            save_json(MANIFEST_PATH, manifest)
+            recorded = True
+            _DIR_SIZE_CACHE.pop(str(BACKUPS_DIR.resolve()), None)
+            if job_id and job_id in _JOBS:
+                _JOBS[job_id]["status"] = "done"
+                _JOBS[job_id]["result"] = entry
+    except Exception as exc:
+        if not recorded:
+            try:
+                archive_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if job_id:
-            _JOBS[job_id]["status"] = "done"
-            _JOBS[job_id]["result"] = entry
+            with _STATE_LOCK:
+                job = _JOBS.get(job_id)
+                if job:
+                    job["status"] = "error"
+                    job["error"] = str(exc)
+        raise
+    log.info("Backup created: %s (%.2f MB, %d files)", archive_name, entry.get("archive_size_mb", 0), total)
     return entry
 
 
 def restore_backup(archive_file: str, target_name: str | None = None, safety_backup: bool = True) -> dict[str, Any]:
-    archive_path = (BACKUPS_DIR / archive_file).resolve()
-    try:
-        archive_path.relative_to(BACKUPS_DIR.resolve())
-    except ValueError as exc:
-        raise ValueError("Invalid archive path") from exc
+    archive_path = _resolve_direct_child(BACKUPS_DIR, archive_file, (".zip",))
     if not archive_path.is_file():
         raise FileNotFoundError(f"Backup archive not found: {archive_file}")
 
@@ -340,34 +521,41 @@ def restore_backup(archive_file: str, target_name: str | None = None, safety_bac
         names = zf.namelist()
         if not names:
             raise ValueError("Backup archive is empty")
-        top_prefix = names[0].split("/")[0]
-        dest_name = (target_name or top_prefix).strip()
-        if not dest_name or any(sep in dest_name for sep in ("/", "\\", "..")):
-            raise ValueError("Invalid target world name")
+        first_seg = names[0].replace("\\", "/").split("/")[0]
+        top_prefix = first_seg if any(n.replace("\\", "/").startswith(first_seg + "/") for n in names) else ""
+        dest_name = _validate_target_name(target_name or top_prefix or "Restored World")
 
-        dest_dir = saves_dir / dest_name
-        pre_backup_id = None
-        if dest_dir.exists():
-            if safety_backup and (dest_dir / "level.dat").is_file():
-                pre = create_backup("live", dest_name, note=f"Auto safety backup before restoring {archive_file}")
-                pre_backup_id = pre["id"]
-            shutil.rmtree(dest_dir)
+        staged = Path(tempfile.mkdtemp(prefix=".restore-staging-", dir=str(saves_dir)))
+        try:
+            for member in zf.infolist():
+                rel = member.filename.replace("\\", "/")
+                if top_prefix:
+                    if rel == top_prefix:
+                        continue
+                    if not rel.startswith(top_prefix + "/"):
+                        continue
+                    rel = rel[len(top_prefix) + 1:]
+                safe = _safe_member_rel(rel)
+                if safe is None:
+                    continue
+                target_path = staged / safe
+                if member.is_dir():
+                    target_path.mkdir(parents=True, exist_ok=True)
+                else:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(member) as src, open(target_path, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+            if not (staged / "level.dat").is_file():
+                raise ValueError("Backup archive does not contain a level.dat at the world root")
+        except Exception:
+            shutil.rmtree(staged, ignore_errors=True)
+            raise
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        for member in zf.infolist():
-            rel = member.filename.replace("\\", "/")
-            if rel.startswith(top_prefix + "/"):
-                rel = rel[len(top_prefix) + 1:]
-            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                continue
-            target_path = dest_dir / rel
-            if member.is_dir():
-                target_path.mkdir(parents=True, exist_ok=True)
-            else:
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(member) as src, open(target_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-
+    dest_dir, pre_backup_id = _finalize_restore(
+        staged, saves_dir, dest_name, safety_backup,
+        f"Auto safety backup before restoring {archive_file}",
+    )
+    log.info("Restored backup %s -> %s", archive_file, dest_dir)
     return {
         "restored_to": str(dest_dir),
         "world_name": dest_name,
@@ -376,20 +564,18 @@ def restore_backup(archive_file: str, target_name: str | None = None, safety_bac
 
 
 def get_cached_world_analysis(path: Path) -> dict[str, Any]:
-    """Cache expensive directory walks keyed by level.dat mtime."""
-    level_dat = path / "level.dat"
-    try:
-        mtime = level_dat.stat().st_mtime if level_dat.is_file() else 0.0
-    except OSError:
-        mtime = 0.0
+    # Keyed by level.dat mtime plus mtimes/entry-counts of the subdirectories
+    # whose contents can change without level.dat changing (new region files,
+    # playerdata, stats). Signature cost is a handful of stats vs a full walk.
+    stamp = _world_cache_signature(path)
     key = str(path.resolve())
     with _STATE_LOCK:
         cached = _WORLD_CACHE.get(key)
-        if cached and cached[0] == mtime:
+        if cached and cached[0] == stamp:
             return cached[1]
     analysis = analyze_world_dir(path)
     with _STATE_LOCK:
-        _WORLD_CACHE[key] = (mtime, analysis)
+        _WORLD_CACHE[key] = (stamp, analysis)
     return analysis
 
 
@@ -398,8 +584,9 @@ def apply_retention(world_name: str, max_backups: int) -> int:
     if max_backups <= 0:
         return 0
     with _STATE_LOCK:
-        manifest = load_json(MANIFEST_PATH, [])
+        manifest = load_manifest()
         matching = [m for m in manifest if m.get("world_name") == world_name]
+        matching.sort(key=lambda m: str(m.get("created_at") or ""), reverse=True)
         to_remove = matching[max_backups:]
         removed_ids = set()
         for item in to_remove:
@@ -419,35 +606,40 @@ def apply_retention(world_name: str, max_backups: int) -> int:
 
 
 def upload_to_github_release(archive_file: str) -> dict[str, Any]:
-    archive_path = (BACKUPS_DIR / archive_file).resolve()
-    archive_path.relative_to(BACKUPS_DIR.resolve())
+    archive_path = _resolve_direct_child(BACKUPS_DIR, archive_file, (".zip",))
     if not archive_path.is_file():
         raise FileNotFoundError(f"Backup archive not found: {archive_file}")
-    tag = "backup-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    subprocess.run(
-        [
-            "gh", "release", "create", tag, str(archive_path),
-            "--title", f"Minecraft Backup {tag}",
-            "--notes", f"Compressed backup: `{archive_file}`",
-        ],
-        cwd=str(REPO_ROOT),
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    tag = "backup-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+    try:
+        subprocess.run(
+            [
+                "gh", "release", "create", tag, str(archive_path),
+                "--title", f"Minecraft Backup {tag}",
+                "--notes", f"Compressed backup: `{archive_file}`",
+            ],
+            cwd=str(REPO_ROOT),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError("GitHub CLI (gh) was not found on PATH. Install it from https://cli.github.com/ and run `gh auth login`.") from exc
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise RuntimeError(detail or f"gh release create failed (exit {exc.returncode})") from exc
     with _STATE_LOCK:
-        manifest = load_json(MANIFEST_PATH, [])
+        manifest = load_manifest()
         for item in manifest:
             if item.get("archive_file") == archive_file:
                 item["github_release"] = tag
                 break
         save_json(MANIFEST_PATH, manifest)
+    log.info("Uploaded %s as GitHub release %s", archive_file, tag)
     return {"tag": tag}
 
 
 def verify_backup(archive_file: str) -> dict[str, Any]:
-    archive_path = (BACKUPS_DIR / archive_file).resolve()
-    archive_path.relative_to(BACKUPS_DIR.resolve())
+    archive_path = _resolve_direct_child(BACKUPS_DIR, archive_file, (".zip",))
     if not archive_path.is_file():
         raise FileNotFoundError(f"Backup archive not found: {archive_file}")
     with zipfile.ZipFile(archive_path, "r") as zf:
@@ -474,99 +666,120 @@ def get_git_history(limit: int = 20) -> list[dict[str, str]]:
 
 
 def restore_repo_world(world_name: str, target_name: str | None = None, safety_backup: bool = True) -> dict[str, Any]:
-    """Copy a world folder from the repo into Minecraft saves with optional safety backup."""
     world_path = resolve_world_path("repo", world_name)
     if world_path is None:
         raise FileNotFoundError(f"Repo world not found: {world_name}")
 
-    dest_name = (target_name or world_name).strip()
-    if not dest_name or any(sep in dest_name for sep in ("/", "\\", "..")):
-        raise ValueError("Invalid target folder name")
-
+    dest_name = _validate_target_name(target_name or world_name)
     saves_dir = get_mc_saves_dir()
     saves_dir.mkdir(parents=True, exist_ok=True)
-    dest_dir = saves_dir / dest_name
-    pre_backup_id = None
-    if dest_dir.exists():
-        if safety_backup and (dest_dir / "level.dat").is_file():
-            pre = create_backup("live", dest_name, note=f"Auto safety backup before restoring repo world {world_name}")
-            pre_backup_id = pre["id"]
-        shutil.rmtree(dest_dir)
-
-    shutil.copytree(
-        world_path,
-        dest_dir,
-        ignore=shutil.ignore_patterns("session.lock", "level.dat_old", "*.dat_old"),
+    staged = Path(tempfile.mkdtemp(prefix=".restore-staging-", dir=str(saves_dir)))
+    try:
+        shutil.copytree(
+            world_path,
+            staged,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("session.lock", "level.dat_old", "*.dat_old"),
+        )
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
+    dest_dir, pre_backup_id = _finalize_restore(
+        staged, saves_dir, dest_name, safety_backup,
+        f"Auto safety backup before restoring repo world {world_name}",
     )
+    log.info("Restored repo world %s -> %s", world_name, dest_dir)
     return {"restored_to": str(dest_dir), "world_name": dest_name, "safety_backup": pre_backup_id}
 
 
-def restore_from_git_commit(commit_hash: str, world_name: str, target_name: str | None = None) -> dict[str, Any]:
-    """Stream a world folder from an old Git commit into Minecraft saves without changing HEAD."""
+def restore_from_git_commit(commit_hash: str, world_name: str, target_name: str | None = None, safety_backup: bool = True) -> dict[str, Any]:
     if not commit_hash or not all(c in "0123456789abcdefABCDEF" for c in commit_hash):
         raise ValueError("Invalid commit hash")
-    dest_name = (target_name or f"{world_name} ({commit_hash})").strip()
-    if not dest_name or any(sep in dest_name for sep in ("/", "\\", "..")):
-        raise ValueError("Invalid target folder name")
+    dest_name = _validate_target_name(target_name or f"{world_name} ({commit_hash})")
 
     saves_dir = get_mc_saves_dir()
     saves_dir.mkdir(parents=True, exist_ok=True)
-    dest_dir = saves_dir / dest_name
-    if dest_dir.exists():
-        shutil.rmtree(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix=".restore-staging-", dir=str(saves_dir)))
+    extracted = 0
+    try:
+        proc = subprocess.Popen(
+            ["git", "archive", "--format=tar", commit_hash, "--", world_name],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        prefix = f"{world_name}/"
+        tf = None
+        try:
+            tf = tarfile.open(fileobj=proc.stdout, mode="r|")
+        except tarfile.ReadError:
+            tf = None  # empty stream (e.g. pathspec not in commit); exit/output checks below decide
+        if tf is not None:
+            with tf:
+                for member in tf:
+                    rel = member.name.replace("\\", "/")
+                    if rel.startswith(prefix):
+                        rel = rel[len(prefix):]
+                    safe = _safe_member_rel(rel)
+                    if safe is None:
+                        continue
+                    target_path = staged / safe
+                    if member.isdir():
+                        target_path.mkdir(parents=True, exist_ok=True)
+                    elif member.isfile():
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        src = tf.extractfile(member)
+                        if src:
+                            with src, open(target_path, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            extracted += 1
+        proc.wait()
+        if proc.returncode != 0:
+            err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+            raise RuntimeError(err or "git archive failed")
+        if extracted == 0:
+            raise RuntimeError(f"World '{world_name}' not found in commit {commit_hash}")
+        if not (staged / "level.dat").is_file():
+            raise RuntimeError(f"World '{world_name}' in commit {commit_hash} has no level.dat")
+    except Exception:
+        shutil.rmtree(staged, ignore_errors=True)
+        raise
 
-    proc = subprocess.Popen(
-        ["git", "archive", "--format=tar", commit_hash, "--", world_name],
-        cwd=str(REPO_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    dest_dir, pre_backup_id = _finalize_restore(
+        staged, saves_dir, dest_name, safety_backup,
+        f"Auto safety backup before restoring git commit {commit_hash} ({world_name})",
     )
-    assert proc.stdout is not None
-    prefix = f"{world_name}/"
-    with tarfile.open(fileobj=proc.stdout, mode="r|") as tf:
-        for member in tf:
-            rel = member.name.replace("\\", "/")
-            if rel.startswith(prefix):
-                rel = rel[len(prefix):]
-            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                continue
-            target_path = dest_dir / rel
-            if member.isdir():
-                target_path.mkdir(parents=True, exist_ok=True)
-            elif member.isfile():
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                src = tf.extractfile(member)
-                if src:
-                    with src, open(target_path, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-    proc.wait()
-    if proc.returncode != 0:
-        err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
-        raise RuntimeError(err or "git archive failed")
-
-    return {"restored_to": str(dest_dir), "world_name": dest_name, "commit": commit_hash}
+    log.info("Restored git commit %s (%s) -> %s", commit_hash, world_name, dest_dir)
+    return {"restored_to": str(dest_dir), "world_name": dest_name, "commit": commit_hash, "safety_backup": pre_backup_id}
 
 
 def auto_backup_loop() -> None:
+    interval_min = 30
     while True:
-        cfg = load_json(
-            CONFIG_PATH,
-            {"enabled": False, "interval_minutes": 30, "max_backups": 10, "source": "live", "world_name": ""},
-        )
-        interval_sec = max(60, int(cfg.get("interval_minutes", 30)) * 60)
-        if cfg.get("enabled") and cfg.get("world_name"):
-            try:
-                entry = create_backup(
-                    cfg.get("source", "live"),
-                    cfg["world_name"],
-                    note="Scheduled auto-backup",
-                )
-                pruned = apply_retention(cfg["world_name"], int(cfg.get("max_backups", 0)))
-                log.info("Auto-backup created: %s (pruned %d old)", entry["id"], pruned)
-            except Exception as exc:
-                log.error("Auto-backup failed: %s", exc)
-        time.sleep(interval_sec)
+        try:
+            cfg = load_json(
+                CONFIG_PATH,
+                {"enabled": False, "interval_minutes": 30, "max_backups": 10, "source": "live", "world_name": ""},
+            )
+            if not isinstance(cfg, dict):
+                cfg = {}
+            interval_min = _safe_int(cfg.get("interval_minutes", 30), 30, 1, 1440)
+            if cfg.get("enabled") and cfg.get("world_name"):
+                try:
+                    entry = create_backup(
+                        cfg.get("source", "live"),
+                        cfg["world_name"],
+                        note="Scheduled auto-backup",
+                    )
+                    pruned = apply_retention(cfg["world_name"], _safe_int(cfg.get("max_backups", 0), 0, 0, 100000))
+                    log.info("Auto-backup created: %s (pruned %d old)", entry["id"], pruned)
+                except Exception as exc:
+                    log.error("Auto-backup failed: %s", exc)
+        except Exception as exc:  # keep the scheduler alive on a bad config file
+            log.error("Auto-backup loop error: %s", exc)
+            interval_min = 30
+        time.sleep(max(60, interval_min * 60))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -582,10 +795,41 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", 0))
+        raw_length = self.headers.get("Content-Length", 0)
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid Content-Length") from exc
+        if length < 0 or length > MAX_JSON_BODY_BYTES:
+            raise ValueError("Request body too large")
         if length == 0:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        data = json.loads(self.rfile.read(length).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON request body must be an object")
+        return data
+
+    def do_HEAD(self) -> None:
+        # Static dashboard files only; mirrors do_GET headers without a body.
+        path = urllib.parse.urlparse(self.path).path
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        file_path = (DASHBOARD_DIR / rel).resolve()
+        try:
+            file_path.relative_to(DASHBOARD_DIR.resolve())
+        except ValueError:
+            self.send_error(403)
+            return
+        if not file_path.is_file():
+            self.send_error(404)
+            return
+        st = file_path.stat()
+        self.send_response(200)
+        mime, _ = mimetypes.guess_type(str(file_path))
+        self.send_header("Content-Type", mime or "application/octet-stream")
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("Last-Modified", formatdate(st.st_mtime, usegmt=True))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -593,10 +837,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/status":
             cfg = load_json(CONFIG_PATH, {"enabled": False, "interval_minutes": 30, "source": "live", "world_name": ""})
+            if not isinstance(cfg, dict):
+                cfg = {}
+            saves_dir = get_mc_saves_dir()
             self._send_json({
+                "server_version": VERSION,
                 "repo_root": str(REPO_ROOT),
-                "mc_saves_dir": str(get_mc_saves_dir()),
-                "mc_saves_exists": get_mc_saves_dir().is_dir(),
+                "mc_saves_dir": str(saves_dir),
+                "mc_saves_exists": saves_dir.is_dir(),
                 "detected_saves_dirs": detect_saves_dirs(),
                 "cloud_sync_dir": cfg.get("cloud_sync_dir", ""),
                 "git_size_mb": get_cached_dir_size_mb(REPO_ROOT / ".git"),
@@ -629,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/jobs/"):
             job_id = urllib.parse.unquote(path[len("/api/jobs/"):])
             with _STATE_LOCK:
-                job = _JOBS.get(job_id)
+                job = dict(_JOBS[job_id]) if job_id in _JOBS else None
             if not job:
                 self.send_error(404)
                 return
@@ -638,9 +886,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/backups/download/"):
             archive_file = urllib.parse.unquote(path[len("/api/backups/download/"):])
-            archive_path = (BACKUPS_DIR / archive_file).resolve()
             try:
-                archive_path.relative_to(BACKUPS_DIR.resolve())
+                archive_path = _resolve_direct_child(BACKUPS_DIR, archive_file, (".zip",))
             except ValueError:
                 self.send_error(403)
                 return
@@ -649,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{archive_path.name}"')
+            self.send_header("Content-Disposition", _content_disposition(archive_path.name))
             self.send_header("Content-Length", str(archive_path.stat().st_size))
             self.end_headers()
             with open(archive_path, "rb") as f:
@@ -670,29 +917,29 @@ class Handler(BaseHTTPRequestHandler):
                 source = urllib.parse.unquote(parts[3])
                 name = urllib.parse.unquote(parts[4])
                 wp = resolve_world_path(source, name)
-                if wp and (wp / "icon.png").is_file():
-                    data = (wp / "icon.png").read_bytes()
+                icon_path = wp / "icon.png" if wp else None
+                if icon_path and icon_path.is_file():
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
-                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Content-Length", str(icon_path.stat().st_size))
                     self.end_headers()
-                    self.wfile.write(data)
+                    with open(icon_path, "rb") as f:
+                        shutil.copyfileobj(f, self.wfile)
                     return
             self.send_error(404)
             return
 
         if path == "/api/backups":
-            manifest = load_json(MANIFEST_PATH, [])
+            manifest = load_manifest()
             for item in manifest:
-                item["exists_locally"] = (BACKUPS_DIR / item.get("archive_file", "")).is_file()
+                item["exists_locally"] = (BACKUPS_DIR / str(item.get("archive_file", ""))).is_file()
             self._send_json({"backups": manifest})
             return
 
         if path.startswith("/api/eaglercraft/download/"):
             fname = urllib.parse.unquote(path[len("/api/eaglercraft/download/"):])
-            fpath = (EAGLERCRAFT_DIR / fname).resolve()
             try:
-                fpath.relative_to(EAGLERCRAFT_DIR.resolve())
+                fpath = _resolve_direct_child(EAGLERCRAFT_DIR, fname, (".zip", ".epk"))
             except ValueError:
                 self.send_error(403)
                 return
@@ -701,7 +948,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Disposition", f'attachment; filename="{fpath.name}"')
+            self.send_header("Content-Disposition", _content_disposition(fpath.name))
             self.send_header("Content-Length", str(fpath.stat().st_size))
             self.end_headers()
             with open(fpath, "rb") as f:
@@ -721,7 +968,8 @@ class Handler(BaseHTTPRequestHandler):
                     epk_version = None
                     if epk.is_file():
                         try:
-                            hdr = epk.read_bytes()[:24]
+                            with open(epk, "rb") as fh:
+                                hdr = fh.read(24)
                             if hdr.startswith(b"EAGPKG$$"):
                                 epk_version = hdr[9:15].decode("ascii", errors="ignore").strip()
                         except Exception:
@@ -740,7 +988,8 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     epk_version = None
                     try:
-                        hdr = epk.read_bytes()[:24]
+                        with open(epk, "rb") as fh:
+                            hdr = fh.read(24)
                         if hdr.startswith(b"EAGPKG$$"):
                             epk_version = hdr[9:15].decode("ascii", errors="ignore").strip()
                     except Exception:
@@ -772,11 +1021,26 @@ class Handler(BaseHTTPRequestHandler):
         if not file_path.is_file():
             self.send_error(404)
             return
+        st = file_path.stat()
+        last_modified = formatdate(st.st_mtime, usegmt=True)
+        ims = self.headers.get("If-Modified-Since")
+        if ims:
+            try:
+                if parsedate_to_datetime(ims).timestamp() >= int(st.st_mtime):
+                    self.send_response(304)
+                    self.send_header("Last-Modified", last_modified)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
+            except (TypeError, ValueError, OverflowError):
+                pass
         mime, _ = mimetypes.guess_type(str(file_path))
         data = file_path.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", mime or "application/octet-stream")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Last-Modified", last_modified)
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
 
@@ -805,9 +1069,13 @@ class Handler(BaseHTTPRequestHandler):
                         create_backup(source=src, world_name=wname, note=note, job_id=job_id)
                     except Exception as exc:
                         with _STATE_LOCK:
-                            _JOBS[job_id] = {"status": "error", "files_done": 0, "total_files": 0, "error": str(exc), "result": None}
+                            job = _JOBS.get(job_id)
+                            if job:
+                                job["status"] = "error"
+                                job["error"] = str(exc)
 
                 with _STATE_LOCK:
+                    _prune_jobs_locked()
                     _JOBS[job_id] = {"status": "queued", "files_done": 0, "total_files": 0, "error": None, "result": None}
                 threading.Thread(target=_run_job, daemon=True).start()
                 self._send_json({"ok": True, "job_id": job_id})
@@ -815,16 +1083,19 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/system/open-folder":
                 kind = body.get("kind", "saves")
+                if kind not in ("saves", "backups"):
+                    raise ValueError("kind must be 'saves' or 'backups'")
                 target = get_mc_saves_dir() if kind == "saves" else BACKUPS_DIR
                 target.mkdir(parents=True, exist_ok=True)
-                if hasattr(os, "startfile"):
-                    os.startfile(str(target))  # type: ignore[attr-defined]
+                _open_folder_native(target)
                 self._send_json({"ok": True, "opened": str(target)})
                 return
 
             if path == "/api/settings/paths":
                 with _STATE_LOCK:
                     cfg = load_json(CONFIG_PATH, {})
+                    if not isinstance(cfg, dict):
+                        cfg = {}
                     if "saves_dir" in body:
                         cfg["saves_dir"] = (body.get("saves_dir") or "").strip()
                     if "cloud_sync_dir" in body:
@@ -844,12 +1115,12 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/backups/delete":
                 archive_file = body.get("archive_file", "")
-                archive_path = (BACKUPS_DIR / archive_file).resolve()
-                archive_path.relative_to(BACKUPS_DIR.resolve())
-                if archive_path.is_file():
-                    archive_path.unlink()
-                manifest = [m for m in load_json(MANIFEST_PATH, []) if m.get("archive_file") != archive_file]
-                save_json(MANIFEST_PATH, manifest)
+                archive_path = _resolve_direct_child(BACKUPS_DIR, archive_file, (".zip",))
+                with _STATE_LOCK:
+                    if archive_path.is_file():
+                        archive_path.unlink()
+                    manifest = [m for m in load_manifest() if m.get("archive_file") != archive_file]
+                    save_json(MANIFEST_PATH, manifest)
                 self._send_json({"ok": True})
                 return
 
@@ -872,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                     commit_hash=body.get("commit_hash", ""),
                     world_name=body.get("world_name", "My New World"),
                     target_name=body.get("target_name") or None,
+                    safety_backup=bool(body.get("safety_backup", True)),
                 )
                 self._send_json({"ok": True, **res})
                 return
@@ -879,9 +1151,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/autobackup":
                 cfg = {
                     "enabled": bool(body.get("enabled", False)),
-                    "interval_minutes": max(1, int(body.get("interval_minutes", 30))),
-                    "max_backups": max(0, int(body.get("max_backups", 10))),
-                    "source": body.get("source", "live"),
+                    "interval_minutes": _safe_int(body.get("interval_minutes", 30), 30, 1, 1440),
+                    "max_backups": _safe_int(body.get("max_backups", 10), 10, 0, 1000),
+                    "source": body.get("source", "live") if body.get("source", "live") in ("live", "repo") else "live",
                     "world_name": body.get("world_name", ""),
                 }
                 with _STATE_LOCK:
@@ -891,6 +1163,7 @@ class Handler(BaseHTTPRequestHandler):
 
             self.send_error(404)
         except Exception as exc:
+            log.warning("POST %s failed: %s", path, exc)
             self._send_json({"ok": False, "error": str(exc)}, status=400)
 
 
@@ -913,14 +1186,19 @@ def _watch_and_reload() -> None:
 
 def main() -> None:
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
-    port = int(os.environ.get("PORT", "8765"))
+    port = PORT
     t = threading.Thread(target=auto_backup_loop, daemon=True)
     t.start()
     if "--reload" in sys.argv:
         threading.Thread(target=_watch_and_reload, daemon=True).start()
         log.info("Auto-reload enabled (watching server.py, nbt_analyzer.py, app/config.py)")
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Minecraft Backup Dashboard running at http://127.0.0.1:{port}")
+    try:
+        server = ThreadingHTTPServer((HOST, port), Handler)
+    except OSError as exc:
+        print(f"[ERROR] Could not bind {HOST}:{port} ({exc}). Is the dashboard already running? "
+              "Set PORT (and MC_BACKUP_HOST if needed) to choose another address.", file=sys.stderr)
+        sys.exit(1)
+    print(f"Minecraft Backup Dashboard running at http://{HOST}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
