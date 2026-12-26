@@ -134,6 +134,35 @@
           <div class="empty-state">No compressed backups yet.</div>
         </div>
       </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2>Compare Backups (World Diff)</h2>
+          <span class="section-hint">Compare playtime, deaths, blocks mined, advancements &amp; regions</span>
+        </div>
+        <div class="auto-form">
+          <label class="field" style="flex:1;min-width:200px">
+            Snapshot A (older)
+            <select id="diffA"></select>
+          </label>
+          <label class="field" style="flex:1;min-width:200px">
+            Snapshot B (newer)
+            <select id="diffB"></select>
+          </label>
+          <button type="button" class="btn btn-secondary" onclick="runDiff()">Compare</button>
+        </div>
+        <div id="diffResult" class="list-meta tabular" style="margin-top:12px"></div>
+      </section>
+
+      <section class="section">
+        <div class="section-header">
+          <h2>Web / Eaglercraft Backups</h2>
+          <span class="section-hint">From lemon-web.net HTML5 Minecraft (eaglercraft_backups/)</span>
+        </div>
+        <div id="eaglercraftList" class="list">
+          <div class="empty-state">No Eaglercraft backups found.</div>
+        </div>
+      </section>
     </div>
 
     <!-- Tab: Git History -->

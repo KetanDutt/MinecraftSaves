@@ -101,8 +101,8 @@ body {
 }
 
 .topbar-inner {
-  max-width: 1120px;
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   padding: var(--s-3) var(--s-6);
   display: flex;
   align-items: center;
@@ -189,8 +189,8 @@ body {
 
 /* ---------- Layout ---------- */
 .container {
-  max-width: 1120px;
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   padding: var(--s-6) var(--s-6) 72px;
   display: flex;
   flex-direction: column;
@@ -296,7 +296,7 @@ body {
   transition: transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
 
-.btn:active { transform: scale(0.97); }
+.btn:active { transform: scale(0.97); transition: transform 100ms ease-out; }
 .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .btn-primary {
@@ -362,8 +362,11 @@ body {
   transition: border-color var(--t-fast) var(--ease);
 }
 
-.field select:focus,
-.field input:focus { border-color: var(--accent); }
+.field select:focus-visible,
+.field input:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-tint);
+}
 
 /* Toggle Switch */
 .switch {
@@ -521,7 +524,10 @@ body {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 2px 8px;
+  transition: border-color var(--t-fast) var(--ease), color var(--t-fast) var(--ease);
 }
+
+.chip:hover { border-color: var(--border-strong); color: var(--text); }
 
 .world-foot {
   display: flex;
@@ -548,12 +554,15 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--s-3);
-  padding: var(--s-3) 0;
+  padding: var(--s-3) var(--s-2);
+  margin: 0 calc(var(--s-2) * -1);
+  border-radius: var(--r-sm);
   border-bottom: 1px solid var(--border);
+  transition: background var(--t-fast) var(--ease);
 }
 
-.list-row:last-child { border-bottom: none; padding-bottom: 0; }
-.list-row:first-child { padding-top: 0; }
+.list-row:hover { background: rgba(255, 255, 255, 0.025); }
+.list-row:last-child { border-bottom: none; }
 
 .list-title {
   display: flex;

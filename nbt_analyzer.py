@@ -198,18 +198,34 @@ def _extract_level_summary(level_nbt: dict[str, Any]) -> dict[str, Any]:
     else:
         pos_rounded = None
 
+    raw_seed = world_gen.get("seed", "") if isinstance(world_gen, dict) else ""
+    if raw_seed in ("", None) and "RandomSeed" in data:
+        raw_seed = data.get("RandomSeed", "")
+
+    # Minecraft 26.x uses difficulty_settings & spawn compound
+    diff_val = data.get("Difficulty")
+    if diff_val is None and isinstance(data.get("difficulty_settings"), dict):
+        diff_val = data["difficulty_settings"].get("difficulty", 2)
+    difficulty_str = diff_val.capitalize() if isinstance(diff_val, str) else DIFFICULTIES.get(diff_val if diff_val is not None else 2, str(diff_val))
+
+    spawn_compound = data.get("spawn")
+    if isinstance(spawn_compound, dict) and isinstance(spawn_compound.get("pos"), list) and len(spawn_compound["pos"]) >= 3:
+        spawn_list = [int(spawn_compound["pos"][0]), int(spawn_compound["pos"][1]), int(spawn_compound["pos"][2])]
+    else:
+        spawn_list = [data.get("SpawnX", 0), data.get("SpawnY", 0), data.get("SpawnZ", 0)]
+
     return {
         "level_name": data.get("LevelName", "Unknown"),
-        "version": version.get("Name", "Unknown") if isinstance(version, dict) else "Unknown",
+        "version": version.get("Name", "Unknown") if isinstance(version, dict) else (f"Eaglercraft (1.8.x / serial {data.get('eaglerVersionSerial')})" if "eaglerVersionSerial" in data else "Unknown"),
         "game_mode": GAME_MODES.get(data.get("GameType", 0), str(data.get("GameType", "?"))),
-        "difficulty": DIFFICULTIES.get(data.get("Difficulty", 2), str(data.get("Difficulty", "?"))),
+        "difficulty": difficulty_str,
         "hardcore": bool(data.get("hardcore", False)),
         "allow_commands": bool(data.get("allowCommands", False)),
-        "seed": str(world_gen.get("seed", "")) if isinstance(world_gen, dict) else "",
+        "seed": str(raw_seed),
         "day_time": data.get("DayTime", 0),
         "minecraft_days": int(data.get("DayTime", 0) // 24000) if data.get("DayTime") else 0,
         "last_played_ms": data.get("LastPlayed", 0),
-        "spawn": [data.get("SpawnX", 0), data.get("SpawnY", 0), data.get("SpawnZ", 0)],
+        "spawn": spawn_list,
         "player_pos": pos_rounded,
         "player_dimension": str(player.get("Dimension", "minecraft:overworld")).replace("minecraft:", ""),
         "player_health": round(float(player.get("Health", 0)), 1) if "Health" in player else None,
@@ -259,15 +275,15 @@ def analyze_world_dir(world_path: Path) -> dict[str, Any]:
             if fname.endswith(".mca") and rel_root.name == "region":
                 parts = rel_root.parts
                 coord = _parse_region_coord(fname)
-                if parts == ("region",):
+                if parts == ("region",) or parts == ("dimensions", "minecraft", "overworld", "region"):
                     summary["regions"]["overworld"] += 1
                     if coord:
                         summary["region_coords"]["overworld"].append(coord)
-                elif parts == ("DIM-1", "region"):
+                elif parts == ("DIM-1", "region") or parts == ("dimensions", "minecraft", "the_nether", "region"):
                     summary["regions"]["nether"] += 1
                     if coord:
                         summary["region_coords"]["nether"].append(coord)
-                elif parts == ("DIM1", "region"):
+                elif parts == ("DIM1", "region") or parts == ("dimensions", "minecraft", "the_end", "region"):
                     summary["regions"]["end"] += 1
                     if coord:
                         summary["region_coords"]["end"].append(coord)
@@ -281,30 +297,56 @@ def analyze_world_dir(world_path: Path) -> dict[str, Any]:
         except Exception as exc:
             summary["level"] = {"error": str(exc)}
 
-    players_map: dict[str, dict[str, Any]] = {}
-    stats_dir = world_path / "stats"
-    if stats_dir.is_dir():
-        for jf in sorted(stats_dir.glob("*.json")):
-            uuid = jf.stem
+    # Minecraft 26.x stores player NBT in players/data/<uuid>.dat instead of level.dat's Player tag
+    if summary["level"] and not summary["level"].get("inventory_count"):
+        for pd_dir in (world_path / "players" / "data", world_path / "playerdata"):
+            if not pd_dir.is_dir():
+                continue
+            pd_files = sorted(pd_dir.glob("*.dat"))
+            if not pd_files:
+                continue
             try:
-                parsed = _summarize_stats(json.loads(jf.read_text(encoding="utf-8")))
-                players_map.setdefault(uuid, {"uuid": uuid})["stats"] = parsed
-                if not summary["stats"]:
-                    summary["stats"] = parsed
+                pd = parse_nbt_bytes(pd_files[0].read_bytes())
+                pos = pd.get("Pos", [0, 0, 0])
+                inv = pd.get("Inventory", [])
+                summary["level"]["player_pos"] = [round(float(pos[0]), 1), round(float(pos[1]), 1), round(float(pos[2]), 1)] if isinstance(pos, list) and len(pos) >= 3 else None
+                summary["level"]["player_dimension"] = str(pd.get("Dimension", "minecraft:overworld")).replace("minecraft:", "")
+                summary["level"]["player_health"] = round(float(pd.get("Health", 0)), 1) if "Health" in pd else None
+                summary["level"]["player_xp_level"] = pd.get("XpLevel", 0) if "XpLevel" in pd else None
+                summary["level"]["inventory_count"] = len(inv)
+                summary["level"]["inventory_preview"] = [
+                    {"id": str(item["id"]).replace("minecraft:", ""), "count": item.get("count", item.get("Count", 1))}
+                    for item in inv[:12]
+                    if isinstance(item, dict) and "id" in item
+                ]
+                break
             except Exception:
                 pass
 
-    adv_dir = world_path / "advancements"
-    if adv_dir.is_dir():
-        for jf in sorted(adv_dir.glob("*.json")):
-            uuid = jf.stem
-            try:
-                parsed = _summarize_advancements(json.loads(jf.read_text(encoding="utf-8")))
-                players_map.setdefault(uuid, {"uuid": uuid})["advancements"] = parsed
-                if not summary["advancements"]:
-                    summary["advancements"] = parsed
-            except Exception:
-                pass
+    players_map: dict[str, dict[str, Any]] = {}
+    for stats_dir in (world_path / "stats", world_path / "players" / "stats"):
+        if stats_dir.is_dir():
+            for jf in sorted(stats_dir.glob("*.json")):
+                uuid = jf.stem
+                try:
+                    parsed = _summarize_stats(json.loads(jf.read_text(encoding="utf-8")))
+                    players_map.setdefault(uuid, {"uuid": uuid})["stats"] = parsed
+                    if not summary["stats"]:
+                        summary["stats"] = parsed
+                except Exception:
+                    pass
+
+    for adv_dir in (world_path / "advancements", world_path / "players" / "advancements"):
+        if adv_dir.is_dir():
+            for jf in sorted(adv_dir.glob("*.json")):
+                uuid = jf.stem
+                try:
+                    parsed = _summarize_advancements(json.loads(jf.read_text(encoding="utf-8")))
+                    players_map.setdefault(uuid, {"uuid": uuid})["advancements"] = parsed
+                    if not summary["advancements"]:
+                        summary["advancements"] = parsed
+                except Exception:
+                    pass
 
     summary["players"] = list(players_map.values())
     return summary

@@ -9,6 +9,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -20,25 +21,46 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from app.config import (
+    BACKUPS_DIR,
+    CONFIG_PATH,
+    DASHBOARD_DIR,
+    DIR_SIZE_TTL as _DIR_SIZE_TTL,
+    EAGLERCRAFT_DIR,
+    HOST,
+    IGNORED_FILES,
+    IGNORED_SUFFIXES,
+    MANIFEST_PATH,
+    PORT,
+    REPO_ROOT,
+)
 from nbt_analyzer import analyze_world_dir, analyze_world_zip
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s %(message)s")
 log = logging.getLogger("mc-backup")
 
-REPO_ROOT = Path(__file__).resolve().parent
-BACKUPS_DIR = REPO_ROOT / "backups"
-MANIFEST_PATH = BACKUPS_DIR / "manifest.json"
-CONFIG_PATH = BACKUPS_DIR / "config.json"
-DASHBOARD_DIR = REPO_ROOT / "dashboard"
-
-IGNORED_FILES = {"session.lock", "level.dat_old"}
-IGNORED_SUFFIXES = (".dat_old",)
-
 _STATE_LOCK = threading.Lock()
 _WORLD_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_ZIP_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _DIR_SIZE_CACHE: dict[str, tuple[float, float]] = {}
 _JOBS: dict[str, dict[str, Any]] = {}
-_DIR_SIZE_TTL = 30.0
+
+
+def get_cached_zip_analysis(path: Path) -> dict[str, Any]:
+    """Cache ZIP metadata analysis keyed by file mtime."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    key = str(path.resolve())
+    with _STATE_LOCK:
+        cached = _ZIP_CACHE.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
+    analysis = analyze_world_zip(path)
+    with _STATE_LOCK:
+        _ZIP_CACHE[key] = (mtime, analysis)
+    return analysis
 
 
 def get_cached_dir_size_mb(path: Path, force: bool = False) -> float:
@@ -666,6 +688,75 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"backups": manifest})
             return
 
+        if path.startswith("/api/eaglercraft/download/"):
+            fname = urllib.parse.unquote(path[len("/api/eaglercraft/download/"):])
+            fpath = (EAGLERCRAFT_DIR / fname).resolve()
+            try:
+                fpath.relative_to(EAGLERCRAFT_DIR.resolve())
+            except ValueError:
+                self.send_error(403)
+                return
+            if not fpath.is_file():
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{fpath.name}"')
+            self.send_header("Content-Length", str(fpath.stat().st_size))
+            self.end_headers()
+            with open(fpath, "rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+            return
+
+        if path == "/api/eaglercraft":
+            items = []
+            if EAGLERCRAFT_DIR.is_dir():
+                seen_stems: set[str] = set()
+                for zp in sorted(EAGLERCRAFT_DIR.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True):
+                    seen_stems.add(zp.stem)
+                    epk = zp.with_suffix(".epk")
+                    analysis = get_cached_zip_analysis(zp)
+                    epk_size_mb = round(epk.stat().st_size / (1024 * 1024), 2) if epk.is_file() else None
+                    zip_size_mb = round(zp.stat().st_size / (1024 * 1024), 2)
+                    epk_version = None
+                    if epk.is_file():
+                        try:
+                            hdr = epk.read_bytes()[:24]
+                            if hdr.startswith(b"EAGPKG$$"):
+                                epk_version = hdr[9:15].decode("ascii", errors="ignore").strip()
+                        except Exception:
+                            pass
+                    items.append({
+                        "file": zp.name,
+                        "epk_file": epk.name if epk.is_file() else None,
+                        "epk_version": epk_version,
+                        "epk_size_mb": epk_size_mb,
+                        "zip_size_mb": zip_size_mb,
+                        "size_diff_mb": round(epk_size_mb - zip_size_mb, 2) if epk_size_mb is not None else None,
+                        "analysis": analysis,
+                    })
+                for epk in sorted(EAGLERCRAFT_DIR.glob("*.epk"), key=lambda p: p.stat().st_mtime, reverse=True):
+                    if epk.stem in seen_stems:
+                        continue
+                    epk_version = None
+                    try:
+                        hdr = epk.read_bytes()[:24]
+                        if hdr.startswith(b"EAGPKG$$"):
+                            epk_version = hdr[9:15].decode("ascii", errors="ignore").strip()
+                    except Exception:
+                        pass
+                    items.append({
+                        "file": None,
+                        "epk_file": epk.name,
+                        "epk_version": epk_version,
+                        "epk_size_mb": round(epk.stat().st_size / (1024 * 1024), 2),
+                        "zip_size_mb": None,
+                        "size_diff_mb": None,
+                        "analysis": {},
+                    })
+            self._send_json({"backups": items})
+            return
+
         if path == "/api/git/history":
             self._send_json({"commits": get_git_history()})
             return
@@ -803,11 +894,31 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": str(exc)}, status=400)
 
 
+def _watch_and_reload() -> None:
+    """Restart the server automatically when any .py file changes."""
+    watched = [REPO_ROOT / "server.py", REPO_ROOT / "nbt_analyzer.py", REPO_ROOT / "app" / "config.py"]
+    mtimes = {p: (p.stat().st_mtime if p.is_file() else 0.0) for p in watched}
+    while True:
+        time.sleep(1.5)
+        for p in watched:
+            try:
+                m = p.stat().st_mtime if p.is_file() else 0.0
+            except OSError:
+                continue
+            if m != mtimes.get(p, 0.0):
+                log.info("Detected change in %s — restarting server...", p.name)
+                subprocess.Popen([sys.executable, *sys.argv], cwd=str(REPO_ROOT))
+                os._exit(0)
+
+
 def main() -> None:
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
     port = int(os.environ.get("PORT", "8765"))
     t = threading.Thread(target=auto_backup_loop, daemon=True)
     t.start()
+    if "--reload" in sys.argv:
+        threading.Thread(target=_watch_and_reload, daemon=True).start()
+        log.info("Auto-reload enabled (watching server.py, nbt_analyzer.py, app/config.py)")
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"Minecraft Backup Dashboard running at http://127.0.0.1:{port}")
     try:

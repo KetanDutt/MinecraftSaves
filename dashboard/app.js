@@ -125,6 +125,33 @@ function renderRegionMap(coords) {
   `;
 }
 
+async function runDiff() {
+  const a = document.getElementById('diffA')?.value;
+  const b = document.getElementById('diffB')?.value;
+  const out = document.getElementById('diffResult');
+  if (!a || !b || !out) return;
+  try {
+    const res = await api(`/api/diff?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`);
+    const d = res.deltas || {};
+    const fmt = (n) => (n > 0 ? `+${n}` : `${n}`);
+    const mins = Math.round((d.play_time_ticks || 0) / 1200);
+    out.innerHTML = `
+      <div class="chips" style="margin-top:4px">
+        <span class="chip">Playtime: ${fmt(mins)}m</span>
+        <span class="chip">Days: ${fmt(d.minecraft_days ?? 0)}</span>
+        <span class="chip">Deaths: ${fmt(d.deaths ?? 0)}</span>
+        <span class="chip">Mob Kills: ${fmt(d.mob_kills ?? 0)}</span>
+        <span class="chip">Blocks Mined: ${fmt(d.blocks_mined ?? 0)}</span>
+        <span class="chip">Advancements: ${fmt(d.advancements ?? 0)}</span>
+        <span class="chip">Regions (O/N/E): ${fmt(d.regions_overworld ?? 0)} / ${fmt(d.regions_nether ?? 0)} / ${fmt(d.regions_end ?? 0)}</span>
+        <span class="chip">Size: ${fmt(d.size_mb ?? 0)} MB</span>
+      </div>
+    `;
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 async function openFolder(kind) {
   try {
     await api('/api/system/open-folder', { method: 'POST', body: JSON.stringify({ kind }) });
@@ -375,11 +402,12 @@ let cachedWorlds = [];
 async function loadAll() {
   refreshBtn.classList.add('spinning');
   try {
-    const [status, worlds, backups, git] = await Promise.all([
+    const [status, worlds, backups, git, ec] = await Promise.all([
       api('/api/status'),
       api('/api/worlds'),
       api('/api/backups'),
       api('/api/git/history'),
+      api('/api/eaglercraft'),
     ]);
 
     document.getElementById('gitSize').textContent = `${status.git_size_mb} MB`;
@@ -441,6 +469,59 @@ async function loadAll() {
           `;
         }).join('')
       : '<div class="empty-state">No compressed backups yet. Click <strong>Backup .zip</strong> on any world in Overview.</div>';
+
+    const diffA = document.getElementById('diffA');
+    const diffB = document.getElementById('diffB');
+    if (diffA && diffB) {
+      const opts = backups.backups.map((b) => `<option value="${escapeHtml(b.id)}">${escapeHtml(b.world_name)} · ${escapeHtml(b.archive_size_mb)} MB (${escapeHtml(b.id)})</option>`).join('');
+      diffA.innerHTML = opts;
+      diffB.innerHTML = opts;
+      if (backups.backups.length >= 2) diffA.selectedIndex = 1;
+    }
+
+    const ecEl = document.getElementById('eaglercraftList');
+    if (ecEl) {
+      const ecItems = ec.backups || [];
+      ecEl.innerHTML = ecItems.length
+        ? ecItems.map((item) => {
+            const lv = item.analysis?.level || {};
+            const reg = item.analysis?.regions || {};
+            const inv = (lv.inventory_preview || []).slice(0, 8);
+            const spawn = Array.isArray(lv.spawn) ? lv.spawn.join(', ') : '—';
+            const diffTxt = item.size_diff_mb != null ? ` (diff +${item.size_diff_mb} MB)` : '';
+            return `
+              <div class="list-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+                  <div class="list-title">
+                    <span>${escapeHtml(item.epk_file || item.file)} / ${escapeHtml(item.file || 'no .zip')}</span>
+                    ${item.zip_size_mb != null ? `<span class="badge tabular">${item.zip_size_mb} MB .zip</span>` : ''}
+                    ${item.epk_file ? `<span class="badge badge-info tabular">${item.epk_size_mb} MB .epk</span>` : ''}
+                    ${item.epk_version ? `<span class="badge badge-accent">${escapeHtml(item.epk_version)}</span>` : ''}
+                  </div>
+                  <div class="row-actions">
+                    ${item.file ? `<a class="btn btn-secondary" href="/api/eaglercraft/download/${encodeURIComponent(item.file)}">Download .zip</a>` : ''}
+                    ${item.epk_file ? `<a class="btn btn-primary" href="/api/eaglercraft/download/${encodeURIComponent(item.epk_file)}">Download .epk</a>` : ''}
+                  </div>
+                </div>
+                <div class="list-meta tabular">
+                  <strong>Engine:</strong> ${escapeHtml(lv.version || 'Eaglercraft 1.8.x')} ·
+                  <strong>Seed:</strong> <code class="mono">${escapeHtml(lv.seed || '—')}</code> ·
+                  <strong>Mode:</strong> ${escapeHtml(lv.game_mode || 'Survival')} · ${escapeHtml(lv.difficulty || 'Normal')} · Spawn ${escapeHtml(spawn)}
+                </div>
+                <div class="list-meta tabular">
+                  <strong>Day:</strong> ${lv.minecraft_days ?? '—'} ·
+                  <strong>XP Lvl:</strong> ${lv.player_xp_level ?? 0} ·
+                  <strong>Health:</strong> ${lv.player_health ?? '—'} ·
+                  <strong>Pos:</strong> <code class="mono">${lv.player_pos ? lv.player_pos.join(', ') : '—'}</code> ·
+                  <strong>Regions:</strong> ${reg.overworld ?? 0} Overworld ·
+                  <strong>Size:</strong> ${item.epk_size_mb ?? '—'} MB vs ${item.zip_size_mb} MB${diffTxt}
+                </div>
+                ${inv.length ? `<div class="chips">${inv.map((i) => `<span class="chip">${escapeHtml(i.id)} ×${i.count}</span>`).join('')}</div>` : ''}
+              </div>
+            `;
+          }).join('')
+        : '<div class="empty-state">No Eaglercraft backups found in eaglercraft_backups/.</div>';
+    }
 
     document.getElementById('gitHistory').innerHTML = git.commits.length
       ? git.commits.map((c) => `

@@ -1,0 +1,420 @@
+[
+  {
+    "id": "My New World__20261226-083337.zip",
+    "world_name": "My New World",
+    "source": "repo",
+    "created_at": "2026-12-26T08:33:41.912178+00:00",
+    "note": "Archived legacy repo world",
+    "archive_file": "My New World__20261226-083337.zip",
+    "archive_size_mb": 842.83,
+    "skipped_temp_files": 3,
+    "cloud_synced_to": null,
+    "github_release": null,
+    "analysis": {
+      "name": "My New World__20261226-083337",
+      "archive_size_bytes": 883776440,
+      "archive_size_mb": 842.83,
+      "regions": {
+        "overworld": 123,
+        "nether": 24,
+        "end": 0
+      },
+      "level": {
+        "level_name": "My New World",
+        "version": "1.21.5",
+        "game_mode": "Survival",
+        "difficulty": "Normal",
+        "hardcore": false,
+        "allow_commands": false,
+        "seed": "6085427195637321011",
+        "day_time": 3071072,
+        "minecraft_days": 127,
+        "last_played_ms": 1749815613539,
+        "spawn": [
+          200,
+          64,
+          208
+        ],
+        "player_pos": [
+          -32.9,
+          63.0,
+          139.1
+        ],
+        "player_dimension": "overworld",
+        "player_health": 20.0,
+        "player_xp_level": 19,
+        "inventory_count": 26,
+        "inventory_preview": [
+          {
+            "id": "netherite_sword",
+            "count": 1
+          },
+          {
+            "id": "netherite_pickaxe",
+            "count": 1
+          },
+          {
+            "id": "netherite_axe",
+            "count": 1
+          },
+          {
+            "id": "dirt",
+            "count": 63
+          },
+          {
+            "id": "crossbow",
+            "count": 1
+          },
+          {
+            "id": "netherite_shovel",
+            "count": 1
+          },
+          {
+            "id": "netherite_hoe",
+            "count": 1
+          },
+          {
+            "id": "bundle",
+            "count": 1
+          },
+          {
+            "id": "totem_of_undying",
+            "count": 1
+          },
+          {
+            "id": "totem_of_undying",
+            "count": 1
+          },
+          {
+            "id": "poppy",
+            "count": 4
+          },
+          {
+            "id": "iron_ingot",
+            "count": 7
+          }
+        ]
+      },
+      "stats": {
+        "play_time_ticks": 1778742,
+        "play_time": "24h 42m",
+        "deaths": 7,
+        "mob_kills": 189,
+        "jump_count": 3755,
+        "damage_dealt": 45907,
+        "damage_taken": 7231,
+        "walk_km": 56.9,
+        "sprint_km": 17.0,
+        "blocks_mined_total": 6050,
+        "items_crafted_total": 4035,
+        "top_mined": [
+          {
+            "id": "dirt",
+            "count": 572
+          },
+          {
+            "id": "netherrack",
+            "count": 532
+          },
+          {
+            "id": "cobblestone",
+            "count": 470
+          },
+          {
+            "id": "sugar_cane",
+            "count": 419
+          },
+          {
+            "id": "stone",
+            "count": 400
+          }
+        ],
+        "top_killed": [
+          {
+            "id": "cow",
+            "count": 53
+          },
+          {
+            "id": "chicken",
+            "count": 50
+          },
+          {
+            "id": "iron_golem",
+            "count": 33
+          },
+          {
+            "id": "zombie",
+            "count": 15
+          },
+          {
+            "id": "skeleton",
+            "count": 10
+          }
+        ]
+      },
+      "advancements": {
+        "completed_count": 28,
+        "highlights": [
+          "story/deflect_arrow",
+          "story/enter_the_nether",
+          "story/follow_ender_eye",
+          "story/form_obsidian",
+          "story/iron_tools",
+          "story/lava_bucket",
+          "story/mine_diamond",
+          "story/mine_stone",
+          "story/obtain_armor",
+          "story/root",
+          "story/smelt_iron",
+          "story/upgrade_tools"
+        ]
+      }
+    }
+  },
+  {
+    "id": "Old World _Gear Lost___20261226-083336.zip",
+    "world_name": "Old World (Gear Lost)",
+    "source": "repo",
+    "created_at": "2026-12-26T08:33:37.191287+00:00",
+    "note": "Archived legacy repo world",
+    "archive_file": "Old World _Gear Lost___20261226-083336.zip",
+    "archive_size_mb": 80.75,
+    "skipped_temp_files": 3,
+    "cloud_synced_to": null,
+    "github_release": null,
+    "analysis": {
+      "name": "Old World _Gear Lost___20261226-083336",
+      "archive_size_bytes": 84674934,
+      "archive_size_mb": 80.75,
+      "regions": {
+        "overworld": 14,
+        "nether": 16,
+        "end": 0
+      },
+      "level": {
+        "level_name": "Old New World",
+        "version": "1.21.5",
+        "game_mode": "Survival",
+        "difficulty": "Normal",
+        "hardcore": false,
+        "allow_commands": false,
+        "seed": "6085427195637321011",
+        "day_time": 1219831,
+        "minecraft_days": 50,
+        "last_played_ms": 1748678754542,
+        "spawn": [
+          200,
+          64,
+          208
+        ],
+        "player_pos": [
+          -39.5,
+          63.9,
+          131.5
+        ],
+        "player_dimension": "overworld",
+        "player_health": 20.0,
+        "player_xp_level": 0,
+        "inventory_count": 0,
+        "inventory_preview": []
+      },
+      "stats": {
+        "play_time_ticks": 218264,
+        "play_time": "3h 1m",
+        "deaths": 4,
+        "mob_kills": 44,
+        "jump_count": 319,
+        "damage_dealt": 2828,
+        "damage_taken": 1442,
+        "walk_km": 7.8,
+        "sprint_km": 2.6,
+        "blocks_mined_total": 980,
+        "items_crafted_total": 447,
+        "top_mined": [
+          {
+            "id": "netherrack",
+            "count": 322
+          },
+          {
+            "id": "soul_soil",
+            "count": 185
+          },
+          {
+            "id": "soul_sand",
+            "count": 95
+          },
+          {
+            "id": "wheat",
+            "count": 58
+          },
+          {
+            "id": "gravel",
+            "count": 53
+          }
+        ],
+        "top_killed": [
+          {
+            "id": "chicken",
+            "count": 36
+          },
+          {
+            "id": "zombie",
+            "count": 2
+          },
+          {
+            "id": "creeper",
+            "count": 2
+          },
+          {
+            "id": "spider",
+            "count": 2
+          },
+          {
+            "id": "skeleton",
+            "count": 1
+          }
+        ]
+      },
+      "advancements": {
+        "completed_count": 18,
+        "highlights": [
+          "nether/root",
+          "story/deflect_arrow",
+          "story/enter_the_nether",
+          "story/form_obsidian",
+          "story/iron_tools",
+          "story/lava_bucket",
+          "story/mine_diamond",
+          "story/mine_stone",
+          "story/obtain_armor",
+          "story/root",
+          "story/smelt_iron",
+          "story/upgrade_tools"
+        ]
+      }
+    }
+  },
+  {
+    "id": "A Whole New World__20261226-081940.zip",
+    "world_name": "A Whole New World",
+    "source": "live",
+    "created_at": "2026-12-26T08:19:41.995838+00:00",
+    "note": "",
+    "archive_file": "A Whole New World__20261226-081940.zip",
+    "archive_size_mb": 165.54,
+    "skipped_temp_files": 3,
+    "cloud_synced_to": null,
+    "github_release": null,
+    "analysis": {
+      "name": "A Whole New World__20261226-081940",
+      "archive_size_bytes": 173581858,
+      "archive_size_mb": 165.54,
+      "regions": {
+        "overworld": 33,
+        "nether": 0,
+        "end": 0
+      },
+      "level": {
+        "level_name": "A Whole New World",
+        "version": "26.4.1",
+        "game_mode": "Survival",
+        "difficulty": "Normal",
+        "hardcore": false,
+        "allow_commands": true,
+        "seed": "",
+        "day_time": 0,
+        "minecraft_days": 0,
+        "last_played_ms": 1798229141769,
+        "spawn": [
+          0,
+          0,
+          0
+        ],
+        "player_pos": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "player_dimension": "overworld",
+        "player_health": null,
+        "player_xp_level": null,
+        "inventory_count": 0,
+        "inventory_preview": []
+      },
+      "stats": {
+        "play_time_ticks": 316438,
+        "play_time": "4h 23m",
+        "deaths": 0,
+        "mob_kills": 30,
+        "jump_count": 1438,
+        "damage_dealt": 3575,
+        "damage_taken": 605,
+        "walk_km": 16.8,
+        "sprint_km": 2.6,
+        "blocks_mined_total": 1924,
+        "items_crafted_total": 1136,
+        "top_mined": [
+          {
+            "id": "short_grass",
+            "count": 499
+          },
+          {
+            "id": "grass_block",
+            "count": 366
+          },
+          {
+            "id": "stone",
+            "count": 196
+          },
+          {
+            "id": "dirt",
+            "count": 113
+          },
+          {
+            "id": "bamboo",
+            "count": 103
+          }
+        ],
+        "top_killed": [
+          {
+            "id": "sheep",
+            "count": 18
+          },
+          {
+            "id": "cow",
+            "count": 5
+          },
+          {
+            "id": "zombie",
+            "count": 3
+          },
+          {
+            "id": "skeleton",
+            "count": 2
+          },
+          {
+            "id": "pillager",
+            "count": 1
+          }
+        ]
+      },
+      "advancements": {
+        "completed_count": 14,
+        "highlights": [
+          "adventure/sleep_in_bed",
+          "adventure/trade",
+          "adventure/voluntary_exile",
+          "husbandry/breed_an_animal",
+          "husbandry/plant_seed",
+          "husbandry/root",
+          "story/deflect_arrow",
+          "story/mine_stone",
+          "story/obtain_armor",
+          "story/root",
+          "story/smelt_iron",
+          "story/upgrade_tools"
+        ]
+      }
+    }
+  }
+]

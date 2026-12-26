@@ -1,8 +1,9 @@
 # Architecture & API Reference
 
 ## Components
-1. **`nbt_analyzer.py`** — Zero-dependency binary NBT reader supporting gzip-compressed and raw `level.dat` files, plus JSON stats/advancement summarization for both extracted world directories and `.zip` archives.
-2. **`server.py`** — `ThreadingHTTPServer` bound to `127.0.0.1:8765` (configurable via `PORT` env var) with:
+1. **`app/config.py`** — Centralized environment & path configuration (`MC_BACKUP_HOST`, `PORT`, `MC_DIR_SIZE_TTL`, paths, ignored temp files).
+2. **`nbt_analyzer.py`** — Zero-dependency binary NBT reader supporting gzip-compressed and raw `level.dat` files, both classic 1.x (`region/`, `DIM-1/`, `DIM1/`, `stats/`, `advancements/`) and **Minecraft 26.x** (`dimensions/minecraft/*/region/`, `players/stats/`, `players/advancements/`) layouts, multi-player summaries, and explored region coordinates.
+3. **`server.py`** — `ThreadingHTTPServer` bound to `127.0.0.1:8765` (configurable via `PORT` env var) with:
    - `_STATE_LOCK` (`threading.Lock`) protecting concurrent reads/writes to `manifest.json`, `config.json`, and `_WORLD_CACHE`.
    - `_WORLD_CACHE` keyed by `(resolved_path, level.dat mtime)` to avoid re-scanning hundreds of MB of `.mca` files on every refresh.
    - Daemon auto-backup loop honoring `interval_minutes` and `max_backups` retention.
