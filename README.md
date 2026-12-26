@@ -14,7 +14,7 @@ Double-click **`install_and_run.bat`** — it locates your Windows Python (`py -
 - **Auto-Backup Scheduler & Cloud Sync Hook** — Background scheduler with configurable interval, retention (`max_backups`), custom TLauncher/Minecraft saves path, and optional post-backup copy to Google Drive / OneDrive.
 - **Headless CLI (`cli.py`)** — Agent-friendly CLI with `--json` output covering all dashboard operations.
 - **GitHub Releases Upload** — One-click upload via `gh release create` (`scripts/upload_release.ps1`).
-- **Dark-Mode Liquid Glass UI** — Sticky scroll-reactive header, sliding segmented tabs, SVG Overworld region heatmaps, in-page glass modals, and dark-themed SweetAlert2 toasts.
+- **Dark-Mode Liquid Glass UI** — Floating scroll-reactive glass header (bottom tab bar on mobile), sliding segmented tabs with keyboard support, SVG Overworld region heatmaps as the signature visual, in-page focus-trapped glass modals, and a single glass toast system (no CDN dependencies).
 
 ## CLI Examples
 ```powershell

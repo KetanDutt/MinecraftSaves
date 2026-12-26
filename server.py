@@ -913,14 +913,14 @@ def _watch_and_reload() -> None:
 
 def main() -> None:
     BACKUPS_DIR.mkdir(parents=True, exist_ok=True)
-    port = int(os.environ.get("PORT", "8765"))
+    port = PORT
     t = threading.Thread(target=auto_backup_loop, daemon=True)
     t.start()
     if "--reload" in sys.argv:
         threading.Thread(target=_watch_and_reload, daemon=True).start()
         log.info("Auto-reload enabled (watching server.py, nbt_analyzer.py, app/config.py)")
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Minecraft Backup Dashboard running at http://127.0.0.1:{port}")
+    server = ThreadingHTTPServer((HOST, port), Handler)
+    print(f"Minecraft Backup Dashboard running at http://{HOST}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
